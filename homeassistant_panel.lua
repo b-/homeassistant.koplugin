@@ -15,7 +15,7 @@ function Panel.isGrouped(config)
         return true
     end
     for _, entity in ipairs(config.entities or {}) do
-        if entity.group ~= nil then
+        if type(entity.group) == "string" and entity.group ~= "" then
             return true
         end
     end
@@ -44,10 +44,16 @@ function Panel.validateLevels(levels)
     if type(levels) ~= "table" then
         return nil, "brightness_levels must be a list of percentages from 1 to 100"
     end
+    -- Count every key, not just the sequence: ipairs would stop at a hole and skip the rest silently
+    local count = 0
+    for _ in pairs(levels) do
+        count = count + 1
+    end
     local seen, cleaned = {}, {}
-    for _, level in ipairs(levels) do
+    for i = 1, count do
+        local level = levels[i]
         if type(level) ~= "number" or level ~= math.floor(level) or level < MIN_LEVEL or level > MAX_LEVEL then
-            return nil, "brightness_levels must contain only whole numbers from 1 to 100"
+            return nil, "brightness_levels must be a list of whole numbers from 1 to 100"
         end
         if not seen[level] then
             seen[level] = true

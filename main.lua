@@ -56,9 +56,9 @@ function HomeAssistant:loadConfig()
     for i, entity in ipairs(ha_config.entities) do
         entity.label = entity.label or string.format("Entity %d (missing label in config)", i)
 
-        -- group is optional and must be a string; anything else is ignored (ungrouped)
-        if entity.group ~= nil and type(entity.group) ~= "string" then
-            logger.warn("homeassistant: group must be a string, ignoring it for:", entity.label)
+        -- group is optional and must be a non-empty string; anything else is ignored (ungrouped)
+        if entity.group ~= nil and (type(entity.group) ~= "string" or entity.group == "") then
+            logger.warn("homeassistant: group must be a non-empty string, ignoring it for:", entity.label)
             entity.group = nil
         end
 
@@ -226,10 +226,7 @@ end
 --- Grouped grid: a section header per group, tiles in rows of grid_columns, lamps open a brightness popover
 function HomeAssistant:showGroupedGrid()
     local columns = self.grid_columns
-    local index_of = {}
-    for i, entity in ipairs(self.config.entities) do
-        index_of[entity] = i
-    end
+    local tile_count = 0 -- unique per tile, so an entity listed twice still gets its own anchor
 
     local grid
     local buttons = {}
@@ -253,11 +250,13 @@ function HomeAssistant:showGroupedGrid()
                     table.insert(row, { text = "", enabled = false, callback = function() end })
                 else
                     local entity = cell
-                    local id = "ha_cell_" .. index_of[entity]
+                    tile_count = tile_count + 1
+                    local id = "ha_cell_" .. tile_count
                     table.insert(row, {
                         id = id,
                         text = entity.label,
                         align = "center",
+                        font_bold = false, -- tiles are regular weight; headers use font_bold = true
                         callback = function()
                             if entity.brightness_levels ~= nil then
                                 self:onShowHABrightnessPopover(entity, grid, id)

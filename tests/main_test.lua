@@ -266,5 +266,55 @@ return {
     check("flat: no headers", dialog.buttons[1][1].font_bold == nil)
 end
 
+-- 14. Entity listed under two groups: each tile has its own id, so each popover anchors to its own tile
+do
+    local cfg = [[
+return {
+    show_setup_hint = false, host = "h", port = 1, https = false, token = "T",
+    entities = {
+        { label = "Lamp", group = "A", target = "light.l", brightness_levels = { 50 } },
+        { label = "Lamp again", group = "B", target = "light.l", brightness_levels = { 50 } },
+        { label = "Lamp", group = "A", target = "light.l", brightness_levels = { 50 } },
+    },
+}
+]]
+    local plugin, rec = load_with(cfg)
+    plugin:onShowHAButtonDialog()
+    local grid = H.last_dialog(rec)
+    local ids, seen, dup = {}, {}, false
+    for _, row in ipairs(grid.buttons) do
+        for _, btn in ipairs(row) do
+            if btn.id then
+                if seen[btn.id] then dup = true end
+                seen[btn.id] = true
+                table.insert(ids, btn.id)
+            end
+        end
+    end
+    check("unique ids: every tile id is distinct", not dup and #ids == 3, table.concat(ids, ","))
+end
+
+-- 15. Tiles are regular weight; headers are bold
+do
+    local plugin, rec = load_with(GROUPED)
+    plugin:onShowHAButtonDialog()
+    local grid = H.last_dialog(rec)
+    check("weight: tiles are not bold", H.find_button(grid, "Ceiling").font_bold == false)
+    check("weight: headers are bold", H.find_button(grid, "Living room").font_bold == true)
+end
+
+-- 16. group = "" is ignored with a warning, and with nothing else grouped the flat list is used
+do
+    local cfg = [[
+return {
+    show_setup_hint = false, host = "h", port = 1, https = false, token = "T",
+    entities = { { label = "X", group = "", action = "light.toggle", target = "light.x" } },
+}
+]]
+    local plugin, rec = load_with(cfg)
+    check("empty group: plugin is flat", plugin.grouped == false)
+    check("empty group: cleared and warned", plugin.config.entities[1].group == nil and #rec.warnings >= 1)
+end
+
 print(string.format("main_test: %d passed, %d failed", passed, failed))
 if failed > 0 then os.exit(1) end

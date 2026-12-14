@@ -55,6 +55,11 @@ for _, bad in ipairs(bad_inputs) do
     check("levels: rejects " .. tostring(type(bad) == "table" and (bad[1] or "{}") or bad), levels == nil and err ~= nil)
 end
 check("levels: rejects nil", select(1, Panel.validateLevels(nil)) == nil)
+-- A hole or sparse keys must not silently drop levels
+check("levels: a nil hole is rejected, not silently truncated",
+    select(1, Panel.validateLevels({ 25, nil, 50 })) == nil)
+check("levels: keyed sparse table is rejected",
+    select(1, Panel.validateLevels({ [1] = 25, [3] = 50, [5] = "bad" })) == nil)
 
 -- buildSections ----------------------------------------------------------------
 local A = { label = "A", group = "Living" }
@@ -84,6 +89,11 @@ local padded = Panel.buildSections({ A, B, C }, 3)[1]   -- Living: A, C => 2 cel
 check("sections: last row padded with FILLER", #padded.cells == 3 and padded.cells[3] == Panel.FILLER)
 
 check("sections: no entities => no sections", #Panel.buildSections({}, 2) == 0)
+-- Empty-string group counts as ungrouped, same as isGrouped
+check("isGrouped: empty group string is not grouped",
+    Panel.isGrouped({ entities = { { label = "a", group = "" } } }) == false)
+local empties = Panel.buildSections({ { label = "e", group = "" } }, 2)
+check("sections: empty group string is untitled trailing section", #empties == 1 and empties[1].title == nil)
 
 -- rows -------------------------------------------------------------------------
 local rows = Panel.rows({ 1, 2, 3, 4, 5 }, 2)
