@@ -13,6 +13,17 @@ return {
     token =                -- Change to your own Long-Lived Access Token
     "PasteYourHomeAssistantLong-LivedAccessTokenHere",
 
+    -- Grouped grid panel (optional). Add `group` to entities, and `columns` (1-4, default 2) if you like.
+    -- Lamps with `brightness_levels` open a popover with Off and one button per level (percent, 1-100).
+    -- Example (uncomment and use your own entity IDs):
+    -- columns = 2,
+    -- entities = {
+    --     { label = "Ceiling", group = "Living room", target = "light.ceiling",
+    --       brightness_levels = { 25, 50, 100 } },
+    --     { label = "Bright living room", group = "Living room", action = "scene.turn_on",
+    --       target = "scene.bright_living_room" },
+    -- },
+
     -- Home Assistant Entity configuration
     entities = {
         -- Perform Actions:

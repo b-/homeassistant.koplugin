@@ -12,7 +12,9 @@ local NetworkMgr = require("ui/network/manager")
 local WidgetContainer = require("ui/widget/container/widgetcontainer")
 local InfoMessage = require("ui/widget/infomessage")
 local ButtonDialog = require("ui/widget/buttondialog")
+local Geom = require("ui/geometry")
 local API = require("homeassistant_api")
+local Panel = require("homeassistant_panel")
 
 local config_path = DataStorage:getSettingsDir() .. "/homeassistant_config.lua"
 
@@ -53,9 +55,35 @@ function HomeAssistant:loadConfig()
     -- Entities without a label would crash the menu, so give them a visible placeholder.
     for i, entity in ipairs(ha_config.entities) do
         entity.label = entity.label or string.format("Entity %d (missing label in config)", i)
+
+        -- group is optional and must be a string; anything else is ignored (ungrouped)
+        if entity.group ~= nil and type(entity.group) ~= "string" then
+            logger.warn("homeassistant: group must be a string, ignoring it for:", entity.label)
+            entity.group = nil
+        end
+
+        -- brightness_levels turns a lamp into a popover; invalid values are reported when the entity is tapped
+        if entity.brightness_levels ~= nil then
+            local levels, err = Panel.validateLevels(entity.brightness_levels)
+            if not levels then
+                entity.config_error = err
+            elseif entity.target == nil then
+                entity.config_error = "brightness_levels needs a target"
+            else
+                entity.levels = levels
+            end
+        end
     end
 
     self.has_config, self.config = has_config, ha_config
+
+    -- Grouped mode (grid panel) is decided after the entity cleanup above
+    self.grouped = Panel.isGrouped(ha_config)
+    local columns, columns_warning = Panel.columns(ha_config)
+    self.grid_columns = columns
+    if columns_warning then
+        logger.warn("homeassistant:", columns_warning)
+    end
 end
 
 --- Initialize the plugin
@@ -164,6 +192,12 @@ function HomeAssistant:onShowHAButtonDialog()
         return
     end
 
+    -- Grouped config: grid panel with section headers (flat list below is unchanged)
+    if self.grouped then
+        self:showGroupedGrid()
+        return
+    end
+
     local button_dialog
     local buttons = {} -- list of rows; each row is a list of buttons (here: one button per row)
 
@@ -189,9 +223,124 @@ function HomeAssistant:onShowHAButtonDialog()
     UIManager:show(button_dialog)
 end
 
+--- Grouped grid: a section header per group, tiles in rows of grid_columns, lamps open a brightness popover
+function HomeAssistant:showGroupedGrid()
+    local columns = self.grid_columns
+    local index_of = {}
+    for i, entity in ipairs(self.config.entities) do
+        index_of[entity] = i
+    end
+
+    local grid
+    local buttons = {}
+
+    for _, section in ipairs(Panel.buildSections(self.config.entities, columns)) do
+        if section.title then
+            table.insert(buttons, {
+                {
+                    text = section.title,
+                    font_bold = true,
+                    align = "left",
+                    callback = function() end, -- headers do nothing; ButtonTable always wraps a callback
+                },
+            })
+        end
+
+        for _, row_cells in ipairs(Panel.rows(section.cells, columns)) do
+            local row = {}
+            for _, cell in ipairs(row_cells) do
+                if cell == Panel.FILLER then
+                    table.insert(row, { text = "", enabled = false, callback = function() end })
+                else
+                    local entity = cell
+                    local id = "ha_cell_" .. index_of[entity]
+                    table.insert(row, {
+                        id = id,
+                        text = entity.label,
+                        align = "center",
+                        callback = function()
+                            if entity.brightness_levels ~= nil then
+                                self:onShowHABrightnessPopover(entity, grid, id)
+                            else
+                                UIManager:close(grid) -- close the grid first, as the flat list does
+                                self:onActivateHAEvent(entity)
+                            end
+                        end,
+                    })
+                end
+            end
+            table.insert(buttons, row)
+        end
+    end
+
+    grid = ButtonDialog:new {
+        title = "\u{EECE} Home Assistant",
+        title_align = "center",
+        width_factor = 0.9,
+        buttons = buttons,
+    }
+    UIManager:show(grid)
+end
+
+--- Brightness popover for a lamp: Off plus one button per configured level
+-- Anchored above/below the tapped grid tile when opened from the grid; centred otherwise.
+-- The grid stays open underneath; choosing a level closes only the popover.
+function HomeAssistant:onShowHABrightnessPopover(entity, grid, cell_id)
+    if entity.config_error then
+        self:buildMessage(entity, nil, entity.config_error)
+        return
+    end
+
+    local popover
+
+    local anchor
+    if grid and cell_id then
+        -- A fresh Geom each time: MovableContainer writes into the table it gets back
+        anchor = function()
+            local button = grid:getButtonById(cell_id)
+            if button and button.dimen then
+                local d = button.dimen
+                return Geom:new { x = d.x, y = d.y, w = d.w, h = d.h }
+            end
+        end
+    end
+
+    local buttons = {}
+    local choices = Panel.popoverChoices(entity)
+    for _, row_choices in ipairs(Panel.rows(choices, 3)) do
+        local row = {}
+        for _, choice in ipairs(row_choices) do
+            table.insert(row, {
+                text = choice.text,
+                align = "center",
+                callback = function()
+                    UIManager:close(popover) -- close the popover first
+                    self:onActivateHAEvent(choice)
+                end,
+            })
+        end
+        table.insert(buttons, row)
+    end
+
+    popover = ButtonDialog:new {
+        title = entity.label,
+        title_align = "center",
+        width_factor = 0.6,
+        buttons = buttons,
+        anchor = anchor,
+    }
+    UIManager:show(popover)
+end
+
 --- Handle ActivateHAEvent (via menu or gesture)
 -- Flow: validate entity -> wait for network (re-runs if Wi-Fi was off) -> call matching API method -> show result
 function HomeAssistant:onActivateHAEvent(entity)
+    -- Lamps with brightness_levels open the brightness popover instead of running an action
+    if entity.brightness_levels ~= nil then
+        self:onShowHABrightnessPopover(entity)
+        return
+    end
+
     if not (entity.action or entity.template or entity.attributes) then
         self:buildMessage(entity, nil, "Invalid config: missing required fields")
         return
@@ -218,6 +367,11 @@ end
 --- Build and show a user-facing message based on the API result
 function HomeAssistant:buildMessage(entity, result, err)
     local title, content, timeout
+
+    -- Quiet entries (brightness popover choices) stay silent on success; errors are still shown
+    if entity.quiet and not err then
+        return
+    end
 
     if err then
         title   = "𝙀𝙧𝙧𝙤𝙧"

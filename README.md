@@ -240,6 +240,31 @@ Use the [template editor](https://my.home-assistant.io/redirect/developer_templa
 
 <img src="assets/template_editor.png" style="width:100%; height:auto;" />
 
+### Grouped grid panel and lamp brightness popovers
+
+Add a `group` to your entities and the **☰ Home Assistant: all entities** dialog switches to a grid with a bold header per group:
+
+```lua
+return {
+    -- ...connection settings...
+    columns = 2,   -- tiles per row, 1-4 (default 2)
+    entities = {
+        { label = "Ceiling", group = "Living room", target = "light.ceiling",
+          brightness_levels = { 25, 50, 100 } },
+        { label = "Bright living room", group = "Living room", action = "scene.turn_on",
+          target = "scene.bright_living_room" },
+        { label = "Play Jazz", action = "media_player.play_media",
+          target = "media_player.living_room_sonos",
+          data = { media_content_type = "music", media_content_id = "..." } },  -- ungrouped: shown at the bottom
+    },
+}
+```
+
+- **Groups:** entities with the same `group` share one section, in the order the groups first appear. Entities without a `group` go in a final section without a header. Leaving `columns` out keeps the default of 2 when any entity has a `group`.
+- **Lamp popovers:** a lamp with `brightness_levels` (whole percentages, 1–100) opens a popover with **Off** and one button per level. It sends `light.turn_on` with `brightness_pct`, so the value is a percentage, not 0–255. A `light.turn_on` on a lamp that can't dim just switches it on. When `brightness_levels` is set, `action` is ignored for that entry.
+- **Errors:** invalid `brightness_levels` or a missing `target` show an error when the entry is tapped. A `group` that isn't a string is ignored, with a warning in the log.
+- Without any `group` or `columns` key, the dialog looks exactly as before.
+
 ## Examples
 
 ### Actions
