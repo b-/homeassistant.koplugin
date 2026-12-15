@@ -104,6 +104,12 @@ function ZenSlider:new(o)
     return obj
 end
 
+-- KOReader's containers (HorizontalGroup and friends) call handleEvent on every child, even one that is
+-- not a widget. The lamp dialog routes taps and pans to the slider itself, so the slider consumes nothing.
+function ZenSlider:handleEvent()
+    return false
+end
+
 -- ---------------------------------------------------------------------------
 -- Internal geometry
 -- ---------------------------------------------------------------------------

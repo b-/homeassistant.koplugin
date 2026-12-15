@@ -192,6 +192,9 @@ function LampDialog:init()
         local check
         check = CheckButton:new {
             text = _("Sync screen warmth to this lamp"),
+            -- Without a width, CheckButton measures its text against parent (it fails otherwise on the device)
+            width = inner_w,
+            parent = self,
             checked = self.sync.checked == true,
             callback = function()
                 -- CheckButton flips `checked` before calling back

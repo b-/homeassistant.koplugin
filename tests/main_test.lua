@@ -440,5 +440,38 @@ return {
     check("flat: no headers", dialog.buttons[1][1].font_bold == nil)
 end
 
+-- 22. Popover with the warmth checkbox (the crash seen on the device), and a popover that fails to show -------
+do
+    local plugin, rec = load_with(GROUPED)
+    rec.natural_light = true
+    local _, dialog = open_ceiling(rec, plugin)
+    check("show: popover with the checkbox opened without error", dialog ~= nil and dialog._rows ~= nil)
+    local box = H.find_widget(dialog, "CheckButton")
+    check("show: checkbox is measured against the popover (width and parent set)",
+        box ~= nil and box.width ~= nil and box.parent == dialog)
+    check("show: each slider takes events and consumes none",
+        #dialog._rows == 2 and dialog._rows[1].slider:handleEvent({ handler = "onShow" }) == false
+        and dialog._rows[2].slider:handleEvent({ handler = "onShow" }) == false)
+end
+do
+    local plugin, rec = load_with(GROUPED)
+    plugin:onShowHAButtonDialog()
+    local grid = H.last_dialog(rec)
+    rec.state_value = CEILING_ON
+    rec.show_error = "widget failed while showing"
+    H.find_button(grid, "Ceiling").callback()
+    local popover
+    for _, w in ipairs(rec.shown) do
+        if w._rows then popover = w end
+    end
+    check("show failure: the popover was attempted", popover ~= nil)
+    check("show failure: the popover is taken off the stack again",
+        popover ~= nil and rec.closed[#rec.closed] == popover)
+    check("show failure: the user is told", last_info(rec) == "Could not open the lamp controls. See crash.log.",
+        tostring(last_info(rec)))
+    local logged = rec.warnings[#rec.warnings] or ""
+    check("show failure: the error is logged", logged:find("could not show the lamp popover", 1, true) ~= nil, logged)
+end
+
 print(string.format("main_test: %d passed, %d failed", passed, failed))
 if failed > 0 then os.exit(1) end

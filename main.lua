@@ -362,7 +362,14 @@ function HomeAssistant:showLampDialog(entity, caps)
                 target = entity.target, quiet = true })
         end,
     }
-    UIManager:show(dialog)
+    -- A widget that fails while it is being shown stays on the stack, and every later event then fails inside it
+    -- too (on the device that crashed the reader). Take it off the stack and say so instead.
+    local shown, show_err = pcall(UIManager.show, UIManager, dialog)
+    if not shown then
+        logger.warn("homeassistant: could not show the lamp popover:", show_err)
+        pcall(UIManager.close, UIManager, dialog)
+        UIManager:show(InfoMessage:new { text = _("Could not open the lamp controls. See crash.log."), timeout = 4 })
+    end
 end
 
 --- True while the screen warmth sync is following this lamp.

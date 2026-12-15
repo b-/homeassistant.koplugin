@@ -53,6 +53,14 @@ function WidgetMethods:free() end
 function WidgetMethods:setText(text) self.text = text end
 function WidgetMethods:paintTo() end
 function WidgetMethods:getButtonById() return nil end
+-- KOReader's WidgetContainer:propagateEvent: each child gets the event in order, and a child that consumes it stops
+-- the walk. Every child must have handleEvent, so a plain table placed in a container fails here as it does on the device.
+function WidgetMethods:handleEvent(event)
+    for _, child in ipairs(self) do
+        if child:handleEvent(event) then return true end
+    end
+    return false
+end
 
 local function widget_class(name)
     return {
@@ -118,7 +126,19 @@ function H.load(dir)
         end,
     }
     package.loaded["ui/uimanager"] = {
-        show = function(_, w) table.insert(rec.shown, w) end,
+        show = function(_, w)
+            -- As on the device, the widget is on the stack before the Show event is broadcast, so a failure
+            -- in the broadcast leaves it there. rec.show_error simulates that failure (once, for the next show).
+            table.insert(rec.shown, w)
+            if rec.show_error then
+                local message = rec.show_error
+                rec.show_error = nil
+                error(message, 0)
+            end
+            if type(w) == "table" and type(w.handleEvent) == "function" then
+                w:handleEvent({ handler = "onShow", args = { n = 0 } })
+            end
+        end,
         close = function(_, w) table.insert(rec.closed, w) end,
         setDirty = function() rec.dirty = rec.dirty + 1 end,
         scheduleIn = function(_, delay, fn) table.insert(rec.scheduled, { delay = delay, fn = fn }) end,
@@ -207,7 +227,17 @@ function H.load(dir)
     package.loaded["ui/gesturerange"] = { new = function(_, o) return o end }
     package.loaded["ui/widget/button"] = widget_class("Button")
     package.loaded["ui/widget/buttontable"] = widget_class("ButtonTable")
-    package.loaded["ui/widget/checkbutton"] = widget_class("CheckButton")
+    -- CheckButton as on the device: without a width it measures its text against self.parent
+    package.loaded["ui/widget/checkbutton"] = {
+        new = function(_, o)
+            o = o or {}
+            if o.width == nil then
+                o.parent:getAddedWidgetAvailableWidth()
+            end
+            o.widget_name = "CheckButton"
+            return setmetatable(o, WidgetMethods)
+        end,
+    }
     package.loaded["ui/widget/container/centercontainer"] = widget_class("CenterContainer")
     package.loaded["ui/widget/container/framecontainer"] = widget_class("FrameContainer")
     package.loaded["ui/widget/container/rightcontainer"] = widget_class("RightContainer")
@@ -236,6 +266,7 @@ function H.load(dir)
         if self.init then o:init() end
         return o
     end
+    InputContainer.handleEvent = WidgetMethods.handleEvent
     package.loaded["ui/widget/container/inputcontainer"] = InputContainer
 
     -- Recording Home Assistant API
