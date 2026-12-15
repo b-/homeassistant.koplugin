@@ -7,6 +7,12 @@ local WS = {}
 
 local B64 = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
 
+-- Limits: a frame or a whole message larger than this is refused. The sizes come from the server,
+-- so the check happens before anything is allocated. get_states on a large house is the biggest read.
+WS.MAX_PAYLOAD = 16 * 1024 * 1024
+-- The device's CA bundle. WS.connect fails closed (sends nothing) when it cannot be loaded.
+WS.CA_FILE = "/etc/ssl/certs/ca-certificates.crt"
+
 --- Base64-encodes a binary string (used for Sec-WebSocket-Key).
 function WS.base64(data)
     local out = {}
@@ -84,6 +90,8 @@ function WS.readFrame(recv)
         len = 0
         for i = 1, 8 do len = len * 256 + ext:byte(i) end
     end
+    -- Refuse the frame before reading or allocating its payload
+    if len > WS.MAX_PAYLOAD then return nil, "frame too large" end
     local key
     if b2 >= 128 then -- servers never mask, but tolerate it
         key, err = recv(4)
@@ -102,7 +110,7 @@ end
 -- send(frame) writes raw bytes; key() returns a fresh 4-byte masking key.
 -- Returns the message text, or nil and an error string (including "closed").
 function WS.readMessage(recv, send, key)
-    local parts = {}
+    local parts, total = {}, 0
     while true do
         local fin, opcode, payload = WS.readFrame(recv)
         if fin == nil then return nil, opcode end
@@ -111,6 +119,8 @@ function WS.readMessage(recv, send, key)
         elseif opcode == 9 then
             send(WS.encodePong(payload, key()))
         elseif opcode == 1 or opcode == 0 then
+            total = total + #payload
+            if total > WS.MAX_PAYLOAD then return nil, "message too large" end
             parts[#parts + 1] = payload
             if fin then return table.concat(parts) end
         end
@@ -126,6 +136,49 @@ function WS.handshakeRequest(host_header, path, key)
         .. "Connection: Upgrade\r\n"
         .. "Sec-WebSocket-Key: " .. key .. "\r\n"
         .. "Sec-WebSocket-Version: 13\r\n\r\n"
+end
+
+--- Lower-cases and matches one host name against a certificate name. "*.example.com" matches
+-- exactly one label in front of example.com (not "example.com" itself, and not "a.b.example.com").
+local function name_matches(pattern, host)
+    pattern, host = pattern:lower(), host:lower()
+    if pattern == host then return true end
+    if pattern:sub(1, 2) == "*." then
+        local suffix = pattern:sub(2) -- ".example.com"
+        if #host > #suffix and host:sub(-#suffix) == suffix then
+            local label = host:sub(1, #host - #suffix)
+            return label ~= "" and not label:find(".", 1, true)
+        end
+    end
+    return false
+end
+
+--- The DNS names a certificate is valid for: its subjectAltName dNSNames, or else its commonName.
+-- cert is a LuaSec certificate (cert:extensions(), cert:subject()).
+function WS.certificateNames(cert)
+    local names = {}
+    for _, ext in pairs(cert:extensions() or {}) do
+        if type(ext) == "table" and type(ext.dNSName) == "table" then
+            for _, n in ipairs(ext.dNSName) do names[#names + 1] = n end
+        end
+    end
+    if #names == 0 then
+        for _, attr in ipairs(cert:subject() or {}) do
+            if attr.name == "commonName" and type(attr.value) == "string" then
+                names[#names + 1] = attr.value
+            end
+        end
+    end
+    return names
+end
+
+--- True when the certificate is valid for host. A certificate with no usable name matches nothing.
+function WS.certificateMatches(cert, host)
+    if not cert or type(host) ~= "string" then return false end
+    for _, name in ipairs(WS.certificateNames(cert)) do
+        if name_matches(name, host) then return true end
+    end
+    return false
 end
 
 --- Returns n random bytes as a string (masking keys and the handshake key).
@@ -166,9 +219,11 @@ function WS.connect(opts)
     local sock = tcp
     if opts.https then
         local ssl = require("ssl")
-        -- Same TLS parameters as KOReader's own https client (verify = "none")
+        -- The server's certificate must chain to a CA in the device's bundle, and must name the host.
+        -- The token is sent only after this function returns a socket, so a failed check sends nothing.
         local wrapped, werr = ssl.wrap(tcp, {
-            mode = "client", protocol = "any", verify = "none",
+            mode = "client", protocol = "any", verify = "peer",
+            cafile = opts.cafile or WS.CA_FILE,
             options = { "all", "no_sslv2", "no_sslv3", "no_tlsv1" },
         })
         if not wrapped then return nil, "tls: " .. tostring(werr) end
@@ -178,6 +233,10 @@ function WS.connect(opts)
         wrapped:settimeout(10)
         local hs, herr = wrapped:dohandshake()
         if not hs then return nil, "tls handshake: " .. tostring(herr) end
+        if not wrapped:getpeerverification() then return nil, "tls: certificate not verified" end
+        if not WS.certificateMatches(wrapped:getpeercertificate(), opts.host) then
+            return nil, "tls: certificate does not name " .. tostring(opts.host)
+        end
         sock = wrapped
     end
 

@@ -270,6 +270,8 @@ return {
     - Only one lamp is followed at a time. Ticking the box for another lamp moves the sync to it.
     - The sync is not kept across a KOReader restart. A dropped connection is retried after 5, 10, 30 and then 60 seconds; after that the sync stops with a message. A rejected access token stops it at once.
     - Home Assistant 2024.x or later is needed for the trigger subscription. Older versions still work: the plugin falls back to a subscription to all state changes and picks out the lamp itself.
+    - Certificate check: with `https = true` the WebSocket is verified. The server's certificate must be trusted by the device's CA bundle (`/etc/ssl/certs/ca-certificates.crt`) and name your `host`. If it does not, the sync stops and no token is sent. With `https = false` the connection is plain and the token travels unencrypted.
+    - Messages from Home Assistant larger than 16 MiB are refused, and the connection is retried like any other drop.
   - `lamp = true` needs `target` to be a single `light.*` entity; otherwise the entry shows an error when tapped.
   - The slider widget is ported from ZenOS (see `NOTICE`).
 - **Older `brightness_levels` lamps:** an entry with `brightness_levels` is still treated as a lamp, so existing configs keep working. The levels list is no longer used; the popover shows the sliders instead.

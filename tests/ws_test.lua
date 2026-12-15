@@ -133,5 +133,52 @@ check("handshake: key and version 13, then a blank line",
 check("random: 16 bytes", #WS.randomBytes(16) == 16)
 check("random: 4-byte masking keys", #WS.randomBytes(4) == 4)
 
+-- 7. Size limits: refused before anything is allocated ---------------------------------------------------
+do
+    -- A header that declares a 20,000,000-byte payload, with no payload bytes after it
+    local header_only = string.char(0x81, 127, 0, 0, 0, 0, 0x01, 0x31, 0x2D, 0x00)
+    local fin_big, err_big = WS.readFrame(reader(header_only))
+    check("limit: a frame declaring 20 MB is refused before its payload is read",
+        fin_big == nil and err_big == "frame too large", tostring(err_big))
+
+    check("limit: the default is 16 MiB", WS.MAX_PAYLOAD == 16 * 1024 * 1024)
+    local old_max = WS.MAX_PAYLOAD
+    WS.MAX_PAYLOAD = 10
+    local joined_big, big_err = WS.readMessage(reader(server_frame(1, "123456", false) .. server_frame(0, "7890ab")),
+        send, key_fn)
+    WS.MAX_PAYLOAD = old_max
+    check("limit: a message over the total limit is refused",
+        joined_big == nil and big_err == "message too large", tostring(big_err))
+end
+
+-- 8. Certificate names: the host must be named by the certificate ------------------------------------------
+do
+    -- Minimal stand-ins for LuaSec's certificate: extensions() keyed by OID, subject() as a list of attributes
+    local function fake_cert(sans, cn)
+        local ext = {}
+        if sans then ext["2.5.29.17"] = { name = "X509v3 Subject Alternative Name", dNSName = sans } end
+        local subject = {}
+        if cn then subject[1] = { name = "commonName", value = cn, oid = "2.5.4.3" } end
+        return { extensions = function() return ext end, subject = function() return subject end }
+    end
+
+    check("cert: an exact subjectAltName matches, ignoring case",
+        WS.certificateMatches(fake_cert({ "HA.example.com" }), "ha.example.com"))
+    check("cert: a different name does not match",
+        not WS.certificateMatches(fake_cert({ "other.example.com" }), "ha.example.com"))
+    check("cert: a wildcard matches one label", WS.certificateMatches(fake_cert({ "*.example.com" }), "ha.example.com"))
+    check("cert: a wildcard does not match two labels",
+        not WS.certificateMatches(fake_cert({ "*.example.com" }), "a.b.example.com"))
+    check("cert: a wildcard does not match the bare domain",
+        not WS.certificateMatches(fake_cert({ "*.example.com" }), "example.com"))
+    check("cert: with a subjectAltName the commonName is ignored",
+        not WS.certificateMatches(fake_cert({ "other.example.com" }, "ha.example.com"), "ha.example.com"))
+    check("cert: the commonName is used when there is no subjectAltName",
+        WS.certificateMatches(fake_cert(nil, "ha.example.com"), "ha.example.com"))
+    check("cert: no certificate matches nothing", not WS.certificateMatches(nil, "ha.example.com"))
+    check("cert: a certificate with no names matches nothing",
+        not WS.certificateMatches(fake_cert(nil, nil), "ha.example.com"))
+end
+
 print(string.format("ws_test: %d passed, %d failed", passed, failed))
 if failed > 0 then os.exit(1) end
