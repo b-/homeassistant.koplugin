@@ -110,6 +110,15 @@ function API:services(entity)
     return self:performRequest(entity, url, "POST", service_data)
 end
 
+--- GET /api/states/<entity_id> - Current state and attributes of one entity (decoded JSON table)
+function API:getState(entity_id)
+    if type(entity_id) ~= "string" or entity_id == "" then
+        return nil, "Invalid config: an entity id is required"
+    end
+    local url = string.format("%s/api/states/%s", self.base_url, entity_id)
+    return self:performRequest(nil, url, "GET")
+end
+
 --- POST /api/template - Evaluate a Home Assistant template
 function API:template(entity)
     if type(entity.template) ~= "string" or entity.template == "" then

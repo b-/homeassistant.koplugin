@@ -1,4 +1,4 @@
---- Pure helpers for the grouped grid panel and lamp brightness popovers.
+--- Pure helpers for the grouped grid panel and the lamp control popover.
 -- No KOReader requires in this file, so it can be unit-tested with plain Lua 5.1.
 
 local Panel = {}
@@ -7,9 +7,11 @@ local Panel = {}
 Panel.FILLER = {}
 
 local MIN_COLUMNS, MAX_COLUMNS, DEFAULT_COLUMNS = 1, 4, 2
-local MIN_LEVEL, MAX_LEVEL = 1, 100
 
---- Grouped mode is on when the config sets `columns` or any entity has a `group`.
+--- Number of segments on each lamp slider. Segment n means n * 10 % brightness.
+Panel.SEGMENTS = 10
+
+--- Grouped mode is on when the config sets `columns` or any entity has a non-empty `group`.
 function Panel.isGrouped(config)
     if config.columns ~= nil then
         return true
@@ -36,35 +38,6 @@ function Panel.columns(config)
         return clamped, string.format("columns %d is outside %d..%d, using %d", value, MIN_COLUMNS, MAX_COLUMNS, clamped)
     end
     return value
-end
-
---- Validates brightness_levels (percentages 1..100).
--- Returns a sorted, de-duplicated list, or nil plus an error message.
-function Panel.validateLevels(levels)
-    if type(levels) ~= "table" then
-        return nil, "brightness_levels must be a list of percentages from 1 to 100"
-    end
-    -- Count every key, not just the sequence: ipairs would stop at a hole and skip the rest silently
-    local count = 0
-    for _ in pairs(levels) do
-        count = count + 1
-    end
-    local seen, cleaned = {}, {}
-    for i = 1, count do
-        local level = levels[i]
-        if type(level) ~= "number" or level ~= math.floor(level) or level < MIN_LEVEL or level > MAX_LEVEL then
-            return nil, "brightness_levels must be a list of whole numbers from 1 to 100"
-        end
-        if not seen[level] then
-            seen[level] = true
-            table.insert(cleaned, level)
-        end
-    end
-    if #cleaned == 0 then
-        return nil, "brightness_levels is empty"
-    end
-    table.sort(cleaned)
-    return cleaned
 end
 
 --- Builds the grid sections in display order.
@@ -118,35 +91,116 @@ function Panel.rows(list, size)
     return rows
 end
 
---- Text shown for a brightness level, e.g. "25 %".
-function Panel.percentLabel(percent)
-    return string.format("%d %%", percent)
+--- A lamp is an entity that opens the control popover instead of running an action.
+-- Either `lamp = true`, or the older `brightness_levels` key (its levels are no longer used).
+function Panel.isLamp(entity)
+    return entity.lamp == true or entity.brightness_levels ~= nil
 end
 
---- Choices for a lamp popover: Off first, then one choice per brightness level.
--- Every choice is a plain entity table for onActivateHAEvent. `text` is the button text,
--- `label` is used in messages, and `quiet` hides the success message.
-function Panel.popoverChoices(entity)
-    local choices = {
-        {
-            text = "Off",
-            label = entity.label .. ": Off",
-            action = "light.turn_off",
-            target = entity.target,
-            quiet = true,
-        },
-    }
-    for _, percent in ipairs(entity.levels or {}) do
-        table.insert(choices, {
-            text = Panel.percentLabel(percent),
-            label = entity.label .. ": " .. Panel.percentLabel(percent),
-            action = "light.turn_on",
-            target = entity.target,
-            data = { brightness_pct = percent },
-            quiet = true,
-        })
+--- Returns an error message for a lamp with an unusable target, or nil when it is fine.
+function Panel.validateLamp(entity)
+    if type(entity.target) ~= "string" or entity.target:match("^light%.[%w_]+$") == nil then
+        return "a lamp needs one light entity as target, for example light.ceiling"
     end
-    return choices
+    return nil
+end
+
+--- Maps a 1..SEGMENTS position to a colour temperature in Kelvin, rounded to 50 K.
+function Panel.kelvinForPosition(position, kelvin_min, kelvin_max)
+    local fraction = (position - 1) / (Panel.SEGMENTS - 1)
+    local kelvin = kelvin_min + (kelvin_max - kelvin_min) * fraction
+    local rounded = math.floor(kelvin / 50 + 0.5) * 50
+    -- Rounding can overshoot the lamp's range, so keep the result inside it
+    return math.max(kelvin_min, math.min(kelvin_max, rounded))
+end
+
+--- Maps a Kelvin value to the nearest 1..SEGMENTS position.
+function Panel.positionForKelvin(kelvin, kelvin_min, kelvin_max)
+    if kelvin_max <= kelvin_min then
+        return 1
+    end
+    local fraction = (kelvin - kelvin_min) / (kelvin_max - kelvin_min)
+    local position = math.floor(1 + fraction * (Panel.SEGMENTS - 1) + 0.5)
+    return math.max(1, math.min(Panel.SEGMENTS, position))
+end
+
+--- Reads what a lamp can do and where its sliders should sit, from a Home Assistant state object.
+-- Returns a table:
+--   on            boolean
+--   brightness    boolean  (the lamp can dim)
+--   brightness_pos 0..SEGMENTS (0 when the lamp is off)
+--   color_temp    boolean  (the lamp reports a Kelvin range)
+--   temp_pos      1..SEGMENTS or nil
+--   kelvin_min, kelvin_max, kelvin  numbers or nil
+function Panel.lampCapabilities(state)
+    local attrs = (state and state.attributes) or {}
+    local modes = {}
+    for _, mode in ipairs(attrs.supported_color_modes or {}) do
+        modes[mode] = true
+    end
+
+    local caps = { on = (state ~= nil) and (state.state == "on") }
+
+    -- A lamp can dim when it reports brightness, or supports any colour mode other than plain on/off
+    local can_dim = false
+    for mode in pairs(modes) do
+        if mode ~= "onoff" then
+            can_dim = true
+        end
+    end
+    caps.brightness = attrs.brightness ~= nil or can_dim
+
+    local percent_of_255 = type(attrs.brightness) == "number" and attrs.brightness / 255 or nil
+    if caps.on and percent_of_255 then
+        caps.brightness_pos = math.max(1, math.min(Panel.SEGMENTS, math.ceil(percent_of_255 * Panel.SEGMENTS - 0.0001)))
+    else
+        caps.brightness_pos = 0
+    end
+
+    caps.kelvin_min = attrs.min_color_temp_kelvin
+    caps.kelvin_max = attrs.max_color_temp_kelvin
+    caps.kelvin = attrs.color_temp_kelvin
+    caps.color_temp = modes.color_temp == true and type(caps.kelvin_min) == "number"
+        and type(caps.kelvin_max) == "number" and caps.kelvin_max > caps.kelvin_min
+    if caps.color_temp then
+        if caps.on and type(caps.kelvin) == "number" then
+            caps.temp_pos = Panel.positionForKelvin(caps.kelvin, caps.kelvin_min, caps.kelvin_max)
+        else
+            caps.temp_pos = 0
+        end
+    end
+    return caps
+end
+
+--- Applies a ButtonProgressWidget callback value to a position.
+-- `tap` is "-", "+", a segment number, or anything else (ignored, e.g. the "more" button).
+function Panel.applyTap(current, tap)
+    if tap == "-" then
+        return math.max(1, current - 1)
+    elseif tap == "+" then
+        return math.min(Panel.SEGMENTS, current + 1)
+    elseif type(tap) == "number" and tap >= 1 and tap <= Panel.SEGMENTS then
+        return tap
+    end
+    return current
+end
+
+--- Status line for the popover title, e.g. "On · 80 % · 3000 K" or "Off".
+function Panel.statusText(caps)
+    if not caps.on then
+        return "Off"
+    end
+    local parts = {}
+    if caps.brightness then
+        table.insert(parts, string.format("%d %%", caps.brightness_pos * 10))
+    end
+    if caps.color_temp and caps.temp_pos and caps.temp_pos > 0 then
+        table.insert(parts, string.format("%d K", Panel.kelvinForPosition(caps.temp_pos, caps.kelvin_min, caps.kelvin_max)))
+    end
+    if #parts == 0 then
+        return "On"
+    end
+    return "On · " .. table.concat(parts, " · ")
 end
 
 return Panel

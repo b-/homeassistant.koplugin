@@ -14,12 +14,12 @@ return {
     "PasteYourHomeAssistantLong-LivedAccessTokenHere",
 
     -- Grouped grid panel (optional). Add `group` to entities, and `columns` (1-4, default 2) if you like.
-    -- Lamps with `brightness_levels` open a popover with Off and one button per level (percent, 1-100).
+    -- A lamp with `lamp = true` opens a popover with brightness and colour temperature sliders
+    -- (read from the light when opened) and Off. `brightness_levels` still marks a lamp for older configs.
     -- Example (uncomment and use your own entity IDs):
     -- columns = 2,
     -- entities = {
-    --     { label = "Ceiling", group = "Living room", target = "light.ceiling",
-    --       brightness_levels = { 25, 50, 100 } },
+    --     { label = "Ceiling", group = "Living room", target = "light.ceiling", lamp = true },
     --     { label = "Bright living room", group = "Living room", action = "scene.turn_on",
     --       target = "scene.bright_living_room" },
     -- },

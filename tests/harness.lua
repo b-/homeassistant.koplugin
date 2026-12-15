@@ -35,6 +35,7 @@ function H.load(dir)
     local rec = {
         shown = {}, closed = {}, dialogs = {}, infos = {}, warnings = {},
         dispatch = {}, api_calls = {}, api_result = nil, offline = false, rerun = nil,
+        bars = {}, trap_texts = {}, dismiss = false, state_value = nil,
     }
 
     package.path = dir .. "/?.lua;" .. package.path
@@ -75,6 +76,29 @@ function H.load(dir)
         new = function(_, o) table.insert(rec.infos, o) return o end,
     }
     package.loaded["ui/geometry"] = { new = function(_, t) return t end }
+    package.loaded["ui/size"] = { border = { window = 2 }, padding = { button = 2, large = 10 } }
+    package.loaded["device"] = {
+        screen = { getWidth = function() return 600 end, getHeight = function() return 800 end },
+    }
+
+    -- Trapper: runs the wrapped function directly, and the "subprocess" as a direct call.
+    -- A dismissed wait is simulated with rec.dismiss = true.
+    package.loaded["ui/trapper"] = {
+        wrap = function(_, func) func() return true end,
+        dismissableRunInSubprocess = function(_, task, text)
+            table.insert(rec.trap_texts, text)
+            if rec.dismiss then return false end
+            return true, task()
+        end,
+    }
+
+    -- ButtonProgressWidget: records each bar; tests call bar.callback(tap) like a tap would
+    package.loaded["ui/widget/buttonprogresswidget"] = {
+        new = function(_, o)
+            table.insert(rec.bars, o)
+            return o
+        end,
+    }
 
     -- ButtonDialog: records every dialog; getButtonById returns the button with a fake on-screen rectangle
     local ButtonDialog = newclass(nil)
@@ -82,6 +106,10 @@ function H.load(dir)
         o = o or {}
         table.insert(rec.dialogs, o)
         return setmetatable(o, { __index = ButtonDialog })
+    end
+    ButtonDialog.addWidget = function(self, widget)
+        self.added_widgets = self.added_widgets or {}
+        table.insert(self.added_widgets, widget)
     end
     ButtonDialog.getButtonById = function(self, id)
         for _, row in ipairs(self.buttons or {}) do
@@ -104,6 +132,10 @@ function H.load(dir)
         return rec.api_result, rec.api_error
     end
     -- Template and state calls return rendered text in the real API
+    function API:getState(entity_id)
+        table.insert(rec.api_calls, { kind = "getState", entity_id = entity_id })
+        return rec.state_value, rec.api_error
+    end
     function API:template(entity)
         table.insert(rec.api_calls, { kind = "template", entity = entity })
         return rec.api_text or "rendered text", rec.api_error

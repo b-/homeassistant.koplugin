@@ -26,14 +26,17 @@ local function eq(a, b)
     return true
 end
 
--- isGrouped ---------------------------------------------------------------
+-- Grid: isGrouped / columns / buildSections / rows -------------------------------------------
 check("isGrouped: plain config is flat", Panel.isGrouped({ entities = { { label = "a" } } }) == false)
 check("isGrouped: group key turns grouped on",
     Panel.isGrouped({ entities = { { label = "a", group = "G" } } }) == true)
 check("isGrouped: columns key turns grouped on", Panel.isGrouped({ columns = 3, entities = {} }) == true)
 check("isGrouped: no entities", Panel.isGrouped({}) == false)
+check("isGrouped: empty group string is not grouped",
+    Panel.isGrouped({ entities = { { label = "a", group = "" } } }) == false)
+check("isGrouped: non-string group is not grouped",
+    Panel.isGrouped({ entities = { { label = "a", group = 42 } } }) == false)
 
--- columns -------------------------------------------------------------------
 check("columns: default is 2", Panel.columns({}) == 2)
 check("columns: 3 stays 3", Panel.columns({ columns = 3 }) == 3)
 local c0, w0 = Panel.columns({ columns = 0 })
@@ -45,23 +48,6 @@ check("columns: string falls back to 2 with warning", cs == 2 and ws ~= nil)
 local cf, wf = Panel.columns({ columns = 2.5 })
 check("columns: fraction falls back to 2 with warning", cf == 2 and wf ~= nil)
 
--- validateLevels -------------------------------------------------------------
-check("levels: sorted and de-duplicated",
-    eq(Panel.validateLevels({ 50, 25, 50 }), { 25, 50 }))
-check("levels: 1 and 100 are accepted", eq(Panel.validateLevels({ 1, 100 }), { 1, 100 }))
-local bad_inputs = { { 0 }, { 101 }, { "50" }, { 2.5 }, {}, "50", 50 }
-for _, bad in ipairs(bad_inputs) do
-    local levels, err = Panel.validateLevels(bad)
-    check("levels: rejects " .. tostring(type(bad) == "table" and (bad[1] or "{}") or bad), levels == nil and err ~= nil)
-end
-check("levels: rejects nil", select(1, Panel.validateLevels(nil)) == nil)
--- A hole or sparse keys must not silently drop levels
-check("levels: a nil hole is rejected, not silently truncated",
-    select(1, Panel.validateLevels({ 25, nil, 50 })) == nil)
-check("levels: keyed sparse table is rejected",
-    select(1, Panel.validateLevels({ [1] = 25, [3] = 50, [5] = "bad" })) == nil)
-
--- buildSections ----------------------------------------------------------------
 local A = { label = "A", group = "Living" }
 local B = { label = "B", group = "Kitchen" }
 local C = { label = "C", group = "Living" }        -- non-contiguous member of Living
@@ -75,7 +61,6 @@ check("sections: non-contiguous group merges", sections[1].cells[1] == A and sec
 check("sections: trailing section has no title", sections[3].title == nil)
 check("sections: trailing keeps U1 and U2", sections[3].cells[1] == U1 and sections[3].cells[2] == U2)
 
--- Every section is padded to a multiple of columns
 for _, columns in ipairs({ 1, 2, 3, 4 }) do
     local secs = Panel.buildSections({ A, B, C, U1, U2 }, columns)
     local ok = true
@@ -87,35 +72,83 @@ end
 
 local padded = Panel.buildSections({ A, B, C }, 3)[1]   -- Living: A, C => 2 cells, pad to 3
 check("sections: last row padded with FILLER", #padded.cells == 3 and padded.cells[3] == Panel.FILLER)
-
 check("sections: no entities => no sections", #Panel.buildSections({}, 2) == 0)
--- Empty-string group counts as ungrouped, same as isGrouped
-check("isGrouped: empty group string is not grouped",
-    Panel.isGrouped({ entities = { { label = "a", group = "" } } }) == false)
+
 local empties = Panel.buildSections({ { label = "e", group = "" } }, 2)
 check("sections: empty group string is untitled trailing section", #empties == 1 and empties[1].title == nil)
 
--- rows -------------------------------------------------------------------------
 local rows = Panel.rows({ 1, 2, 3, 4, 5 }, 2)
 check("rows: splits into rows of 2", #rows == 3 and eq(rows[1], { 1, 2 }) and eq(rows[3], { 5 }))
 check("rows: empty list gives no rows", #Panel.rows({}, 3) == 0)
 
--- percentLabel -------------------------------------------------------------------
-check("percentLabel: 25 %", Panel.percentLabel(25) == "25 %")
+-- Lamps: detection and validation --------------------------------------------------------------
+check("isLamp: lamp = true", Panel.isLamp({ lamp = true }) == true)
+check("isLamp: brightness_levels still marks a lamp", Panel.isLamp({ brightness_levels = { 50 } }) == true)
+check("isLamp: plain action is not a lamp", Panel.isLamp({ action = "light.turn_on" }) == false)
+check("validateLamp: light entity is fine", Panel.validateLamp({ target = "light.ceiling_combined" }) == nil)
+check("validateLamp: missing target", Panel.validateLamp({}) ~= nil)
+check("validateLamp: label target rejected", Panel.validateLamp({ target = { label_id = "x" } }) ~= nil)
+check("validateLamp: non-light entity rejected", Panel.validateLamp({ target = "switch.fan" }) ~= nil)
 
--- popoverChoices -------------------------------------------------------------------
-local lamp = { label = "Ceiling", target = "light.ceiling", levels = { 25, 100 } }
-local choices = Panel.popoverChoices(lamp)
-check("popover: Off comes first", choices[1].text == "Off")
-check("popover: Off calls light.turn_off with the target",
-    choices[1].action == "light.turn_off" and choices[1].target == "light.ceiling")
-check("popover: Off sends no data", choices[1].data == nil)
-check("popover: 3 choices total", #choices == 3, tostring(#choices))
-check("popover: level calls light.turn_on with brightness_pct",
-    choices[2].action == "light.turn_on" and eq(choices[2].data, { brightness_pct = 25 }))
-check("popover: level has text and label", choices[3].text == "100 %" and choices[3].label == "Ceiling: 100 %")
-check("popover: every choice is quiet", choices[1].quiet and choices[2].quiet and choices[3].quiet)
-check("popover: no brightness (0-255) key is sent", choices[2].data.brightness == nil)
+-- Colour temperature mapping ------------------------------------------------------------------------
+check("kelvin: position 1 is the minimum of the range", Panel.kelvinForPosition(1, 2702, 6535) == 2702)
+check("kelvin: never leaves the lamp range", Panel.kelvinForPosition(10, 2702, 6535) <= 6535)
+check("kelvin: position 10 is the maximum", Panel.kelvinForPosition(10, 2702, 6535) == 6535)
+check("kelvin: positions are whole multiples of 50 K",
+    Panel.kelvinForPosition(5, 2702, 6535) % 50 == 0)
+check("position: maximum maps to 10", Panel.positionForKelvin(6535, 2702, 6535) == 10)
+check("position: minimum maps to 1", Panel.positionForKelvin(2702, 2702, 6535) == 1)
+check("position: clamps above range", Panel.positionForKelvin(9000, 2702, 6535) == 10)
+check("position: clamps below range", Panel.positionForKelvin(1000, 2702, 6535) == 1)
+check("position: degenerate range gives 1", Panel.positionForKelvin(3000, 3000, 3000) == 1)
+
+-- Tap handling ------------------------------------------------------------------------------------------
+check("tap: minus steps down", Panel.applyTap(5, "-") == 4)
+check("tap: minus stops at 1", Panel.applyTap(1, "-") == 1)
+check("tap: minus from 0 stays at 1", Panel.applyTap(0, "-") == 1)
+check("tap: plus steps up", Panel.applyTap(5, "+") == 6)
+check("tap: plus stops at 10", Panel.applyTap(10, "+") == 10)
+check("tap: a segment number is taken as is", Panel.applyTap(2, 7) == 7)
+check("tap: other input is ignored", Panel.applyTap(4, "⋮") == 4)
+
+-- Lamp capabilities from Home Assistant states ----------------------------------------------------------
+local ceiling = Panel.lampCapabilities({ state = "on", attributes = {
+    brightness = 255, color_temp_kelvin = 6535, min_color_temp_kelvin = 2702, max_color_temp_kelvin = 6535,
+    supported_color_modes = { "color_temp" } } })
+check("caps: dimmable and colour-temp lamp", ceiling.on and ceiling.brightness and ceiling.color_temp)
+check("caps: full brightness is segment 10", ceiling.brightness_pos == 10)
+check("caps: warmest-to-coolest position for 6535 K", ceiling.temp_pos == 10)
+
+local chandelier = Panel.lampCapabilities({ state = "on", attributes = {
+    brightness = 219, color_temp_kelvin = 2832, min_color_temp_kelvin = 1801, max_color_temp_kelvin = 6535,
+    supported_color_modes = { "color_temp", "hs", "xy" } } })
+check("caps: 219/255 brightness rounds up to segment 9", chandelier.brightness_pos == 9)
+check("caps: 2832 K lands on segment 3", chandelier.temp_pos == 3)
+
+local industrial = Panel.lampCapabilities({ state = "on", attributes = {
+    brightness = 255, supported_color_modes = { "brightness" } } })
+check("caps: brightness-only lamp has no colour bar", industrial.brightness and not industrial.color_temp)
+check("caps: brightness-only lamp has no temp position", industrial.temp_pos == nil)
+
+local off = Panel.lampCapabilities({ state = "off", attributes = {
+    supported_color_modes = { "color_temp" }, min_color_temp_kelvin = 2702, max_color_temp_kelvin = 6535 } })
+check("caps: off lamp is off", off.on == false)
+check("caps: off lamp shows brightness 0 and temp 0", off.brightness_pos == 0 and off.temp_pos == 0)
+
+local switch_like = Panel.lampCapabilities({ state = "on", attributes = { supported_color_modes = { "onoff" } } })
+check("caps: on/off-only light has no brightness bar", switch_like.brightness == false)
+
+local no_modes = Panel.lampCapabilities({ state = "on", attributes = {} })
+check("caps: no reported modes means no sliders", no_modes.brightness == false and no_modes.color_temp == false)
+
+check("caps: nil state is treated as off", Panel.lampCapabilities(nil).on == false)
+
+-- Status text ------------------------------------------------------------------------------------------
+check("status: off", Panel.statusText(off) == "Off")
+check("status: brightness and kelvin", Panel.statusText(ceiling) == "On · 100 % · 6535 K",
+    Panel.statusText(ceiling))
+check("status: brightness only", Panel.statusText(industrial) == "On · 100 %", Panel.statusText(industrial))
+check("status: on with nothing to show", Panel.statusText(switch_like) == "On")
 
 print(string.format("panel_test: %d passed, %d failed", passed, failed))
 if failed > 0 then os.exit(1) end
