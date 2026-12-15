@@ -20,8 +20,11 @@ jobs:
 
       - name: Prepare folder structure
         run: |
-          mkdir -p homeassistant.koplugin
-          cp main.lua _meta.lua homeassistant_api.lua homeassistant_panel.lua homeassistant_config.sample.lua  homeassistant.koplugin/
+          mkdir -p homeassistant.koplugin/icons
+          cp main.lua _meta.lua homeassistant_api.lua homeassistant_panel.lua homeassistant_config.sample.lua \
+             homeassistant_lamp_dialog.lua homeassistant_zen_slider.lua homeassistant_ws.lua homeassistant_warmth_sync.lua \
+             NOTICE homeassistant.koplugin/
+          cp icons/*.svg homeassistant.koplugin/icons/
 
       - name: Create ZIP archive
         run: zip -r homeassistant.koplugin.zip homeassistant.koplugin

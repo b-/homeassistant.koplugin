@@ -1,6 +1,9 @@
--- Behaviour tests for the grouped grid and lamp control popover in main.lua (stubbed KOReader, recording API).
+-- Behaviour tests for main.lua: the grid, the lamp popover (opened through main), the screen warmth sync,
+-- actions and config handling. Stubbed KOReader and a recording API (tests/harness.lua).
 -- Run from the repository root: lua5.1 tests/main_test.lua
+package.path = "./?.lua;" .. package.path
 local H = dofile("tests/harness.lua")
+local Panel = require("homeassistant_panel")
 local dir = "."
 
 local passed, failed = 0, 0
@@ -49,17 +52,45 @@ local function load_with(config_text)
     return H.load(dir)
 end
 
--- Opens the Ceiling lamp from the grid, with the given state returned by Home Assistant
+local function last_info(rec)
+    local last = rec.infos[#rec.infos]
+    return last and last.text
+end
+
+local function write_file(path, text, mode)
+    local f = assert(io.open(path, mode or "w"))
+    f:write(text)
+    f:close()
+end
+
+-- Opens the Ceiling lamp from the grid, with the given state returned by Home Assistant.
+-- Returns the grid and the popover (the lamp dialog shown last).
 local function open_ceiling(rec, plugin, state)
     plugin:onShowHAButtonDialog()
     local grid = H.last_dialog(rec)
     rec.state_value = state or CEILING_ON
     rec.api_calls = {}
     H.find_button(grid, "Ceiling").callback()
-    return grid, H.last_dialog(rec)
+    return grid, H.last_shown(rec)
 end
 
--- 1. Grid: groups become sections, ungrouped entries trail, rows are equal length ------------------
+-- Ticks or unticks the warmth checkbox the way KOReader does: it flips `checked`, then calls back
+local function tick(dialog, on)
+    local box = H.find_widget(dialog, "CheckButton")
+    box.checked = on
+    box.callback()
+end
+
+-- The most recently queued function with this delay (the poll is 1 s, a reconnect is 5 s)
+local function scheduled_with_delay(rec, delay)
+    local found
+    for _, s in ipairs(rec.scheduled) do
+        if s.delay == delay then found = s end
+    end
+    return found
+end
+
+-- 1. Grid: groups become sections, ungrouped entries trail, rows are equal length ------------------------
 do
     local plugin, rec = load_with(GROUPED)
     check("grouped: config is grouped", plugin.grouped == true)
@@ -85,116 +116,157 @@ do
     check("grid: rows are one header cell or two tile cells", same)
 end
 
--- 2. Lamp tile: reads the state, opens the popover with two sliders, keeps the grid open -----------
+-- 2. Lamp tile: reads the state in the background, opens the popover, keeps the grid open ----------------
 do
     local plugin, rec = load_with(GROUPED)
-    local grid, popover = open_ceiling(rec, plugin)
+    local grid, dialog = open_ceiling(rec, plugin)
     check("lamp: state is read for the lamp", #rec.api_calls == 1 and rec.api_calls[1].kind == "getState"
         and rec.api_calls[1].entity_id == "light.ceiling")
     check("lamp: state read runs in the background with a message",
         rec.trap_texts[1] ~= nil and rec.trap_texts[1]:find("Ceiling", 1, true) ~= nil)
-    check("lamp: popover is a new dialog", popover ~= grid)
-    check("lamp: title shows the label and status", popover.title == "Ceiling\nOn · 100 % · 6535 K", popover.title)
-    check("lamp: popover width_factor 0.6", popover.width_factor == 0.6)
+    check("lamp: the popover is a lamp dialog, not a button list", dialog ~= grid and dialog._rows ~= nil)
     check("lamp: grid was not closed", #rec.closed == 0)
-    check("lamp: two sliders (brightness and colour temperature)", #popover.added_widgets == 2)
-    check("lamp: brightness slider starts at full", popover.added_widgets[1].position == 10)
-    check("lamp: colour slider starts at the coolest end", popover.added_widgets[2].position == 10)
-    check("lamp: sliders have 10 segments and -/+ buttons",
-        popover.added_widgets[1].num_buttons == 10 and popover.added_widgets[1].fine_tune == true)
-    check("lamp: Off button is present", H.find_button(popover, "Off") ~= nil)
-    check("lamp: anchored to the tile", type(popover.anchor) == "function")
-    local a1, a2 = popover.anchor(), popover.anchor()
-    check("lamp: anchor returns the tile rectangle", a1.x == 100 and a1.y == 200 and a1.w == 300 and a1.h == 60)
-    check("lamp: anchor is a fresh table each call", a1 ~= a2)
+    check("lamp: status says On", dialog._status_text.text == "On")
+    check("lamp: brightness row reads 100 %", dialog._rows[1].value_text.text == "100 %")
+    check("lamp: colour row reads 6535 K", dialog._rows[2].value_text.text == "6535 K")
+    check("lamp: Off button is present", H.find_button(H.find_widget(dialog, "ButtonTable"), "Off") ~= nil)
 end
 
--- 3. Brightness slider: one light.turn_on with brightness_pct, popover redrawn, grid kept -----------
+-- 3. The warmth checkbox only appears with natural light and a colour-temperature lamp -------------------
 do
     local plugin, rec = load_with(GROUPED)
-    local _, popover = open_ceiling(rec, plugin)
-    rec.api_calls = {}
-    rec.api_result = true
-    rec.api_error = nil
-    rec.closed = {}
-    popover.added_widgets[1].callback(5)
-    check("brightness: one service call", #rec.api_calls == 1, tostring(#rec.api_calls))
-    local call = rec.api_calls[1]
-    check("brightness: action is light.turn_on", call.entity.action == "light.turn_on")
-    check("brightness: target is the lamp", call.entity.target == "light.ceiling")
-    check("brightness: data is brightness_pct 50", call.entity.data.brightness_pct == 50 and call.entity.data.brightness == nil)
-    check("brightness: popover closed and redrawn", rec.closed[1] == popover and #rec.closed == 1)
-    local redrawn = H.last_dialog(rec)
-    check("brightness: redrawn popover shows 50 %", redrawn.title == "Ceiling\nOn · 50 % · 6535 K", redrawn.title)
-    check("brightness: redrawn slider sits at 5", redrawn.added_widgets[1].position == 5)
-    check("brightness: success is silent", #rec.infos == 0)
+    rec.natural_light = false
+    local _, dialog = open_ceiling(rec, plugin)
+    check("checkbox: hidden without natural light", H.find_widget(dialog, "CheckButton") == nil)
 end
-
--- 4. Colour temperature slider: sends color_temp_kelvin, within the lamp's range -------------------
 do
     local plugin, rec = load_with(GROUPED)
-    local _, popover = open_ceiling(rec, plugin)
-    rec.api_calls = {}
-    rec.api_result = true
-    popover.added_widgets[2].callback(2)
-    check("colour: one service call", #rec.api_calls == 1)
-    local data = rec.api_calls[1] and rec.api_calls[1].entity.data
-    check("colour: sends color_temp_kelvin", data ~= nil and type(data.color_temp_kelvin) == "number")
-    check("colour: kelvin stays inside the lamp range",
-        data.color_temp_kelvin >= 2702 and data.color_temp_kelvin <= 6535, tostring(data.color_temp_kelvin))
-    check("colour: sends no brightness", data.brightness_pct == nil)
+    rec.natural_light = true
+    local _, dialog = open_ceiling(rec, plugin, BRIGHTNESS_ONLY_OFF)
+    check("checkbox: hidden for a lamp without colour temperature", H.find_widget(dialog, "CheckButton") == nil)
 end
 
--- 5. -/+ buttons step one segment and send it --------------------------------------------------------------
+-- 4. Ticking the checkbox starts the sync: a child process, the current colour applied, a poll -----------
 do
     local plugin, rec = load_with(GROUPED)
-    local _, popover = open_ceiling(rec, plugin)
-    rec.api_calls = {}
-    popover.added_widgets[1].callback("-")
-    check("minus: one step down sends 90 %", #rec.api_calls == 1 and rec.api_calls[1].entity.data.brightness_pct == 90)
+    rec.natural_light = true
+    local _, dialog = open_ceiling(rec, plugin)
+    local box = H.find_widget(dialog, "CheckButton")
+    check("sync: checkbox shown with natural light and colour", box ~= nil)
+    check("sync: checkbox starts unticked", box ~= nil and box.checked == false)
+    tick(dialog, true)
+    check("sync: one child process started", #rec.forks == 1 and type(rec.forks[1]) == "function")
+    check("sync: the lamp's 6535 K is applied straight away as warmth 0",
+        #rec.warmth == 1 and rec.warmth[1] == 0, table.concat(rec.warmth, ","))
+    check("sync: poll scheduled 1 s ahead", scheduled_with_delay(rec, 1) ~= nil)
+    check("sync: active for this lamp", plugin.warmth_sync ~= nil and plugin.warmth_sync.pid == 4242)
+    check("sync: message names the lamp", last_info(rec) == "Screen warmth follows Ceiling", tostring(last_info(rec)))
+    tick(dialog, false)
 end
 
--- 6. Off: light.turn_off on the lamp, silent on success ---------------------------------------------------
+-- 5. A colour line from the child sets the screen warmth on the next poll --------------------------------
 do
     local plugin, rec = load_with(GROUPED)
-    local _, popover = open_ceiling(rec, plugin)
-    rec.api_calls = {}
-    rec.api_result = true
-    H.find_button(popover, "Off").callback()
-    check("off: light.turn_off on the lamp",
-        #rec.api_calls == 1 and rec.api_calls[1].entity.action == "light.turn_off"
-        and rec.api_calls[1].entity.target == "light.ceiling")
-    check("off: no data sent", rec.api_calls[1].entity.data == nil)
-    check("off: silent on success", #rec.infos == 0)
+    rec.natural_light = true
+    local _, dialog = open_ceiling(rec, plugin)
+    tick(dialog, true)
+    local path = plugin.warmth_sync.out_path
+    write_file(path, "R\nK 3000 2702 6535\n")
+    scheduled_with_delay(rec, 1).fn()
+    check("sync: a colour line sets warmth 92", rec.warmth[#rec.warmth] == 92, tostring(rec.warmth[#rec.warmth]))
+    check("sync: polling continues", #rec.scheduled >= 2)
+    tick(dialog, false)
 end
 
--- 7. Errors: a failed state read shows an error and no popover; a failed slider call shows its error --
+-- 6. Unticking stops the child, removes its output file, and says so -----------------------------------------
+do
+    local plugin, rec = load_with(GROUPED)
+    rec.natural_light = true
+    local _, dialog = open_ceiling(rec, plugin)
+    tick(dialog, true)
+    local path = plugin.warmth_sync.out_path
+    tick(dialog, false)
+    check("untick: child terminated", rec.terminated[1] == 4242)
+    check("untick: sync cleared", plugin.warmth_sync == nil)
+    check("untick: output file removed", io.open(path, "r") == nil)
+    check("untick: message", last_info(rec) == "Screen warmth no longer follows the lamp", tostring(last_info(rec)))
+end
+
+-- 7. The checkbox reflects the sync for this lamp; one lamp is followed at a time -------------------------
+do
+    local plugin, rec = load_with(GROUPED)
+    rec.natural_light = true
+    local _, dialog = open_ceiling(rec, plugin)
+    tick(dialog, true)
+    local path = plugin.warmth_sync.out_path
+
+    plugin:showLampDialog({ label = "Ceiling", target = "light.ceiling", lamp = true }, Panel.lampCapabilities(CEILING_ON))
+    local reopened = H.last_shown(rec)
+    check("reopen: checkbox is ticked while this lamp is followed",
+        H.find_widget(reopened, "CheckButton").checked == true)
+
+    plugin:showLampDialog({ label = "Desk lamp", target = "light.desk", lamp = true }, Panel.lampCapabilities(CEILING_ON))
+    local desk = H.last_shown(rec)
+    check("other lamp: checkbox is unticked", H.find_widget(desk, "CheckButton").checked == false)
+    tick(desk, true)
+    check("other lamp: the first lamp's child is stopped", rec.terminated[1] == 4242)
+    check("other lamp: the sync now follows light.desk",
+        plugin.warmth_sync ~= nil and plugin.warmth_sync.deps.entity_id == "light.desk")
+    tick(desk, false)
+    os.remove(path)
+end
+
+-- 8. The token is rejected: the sync stops and says why --------------------------------------------------------
+do
+    local plugin, rec = load_with(GROUPED)
+    rec.natural_light = true
+    local _, dialog = open_ceiling(rec, plugin)
+    tick(dialog, true)
+    local path = plugin.warmth_sync.out_path
+    write_file(path, "E auth invalid_auth\n")
+    rec.child_done = true
+    scheduled_with_delay(rec, 1).fn()
+    check("auth: sync stops", plugin.warmth_sync == nil)
+    check("auth: message says the token was rejected",
+        last_info(rec) == "Home Assistant rejected the access token", tostring(last_info(rec)))
+    check("auth: output file removed", io.open(path, "r") == nil)
+end
+
+-- 9. The child drops: a new child is started after 5 s ----------------------------------------------------------
+do
+    local plugin, rec = load_with(GROUPED)
+    rec.natural_light = true
+    local _, dialog = open_ceiling(rec, plugin)
+    tick(dialog, true)
+    local path = plugin.warmth_sync.out_path
+    write_file(path, "R\n")
+    rec.child_done = true
+    scheduled_with_delay(rec, 1).fn()
+    check("reconnect: retry queued 5 s ahead", scheduled_with_delay(rec, 5) ~= nil)
+    rec.child_done = false
+    scheduled_with_delay(rec, 5).fn()
+    check("reconnect: a new child is started", #rec.forks == 2)
+    check("reconnect: the sync stays on", plugin.warmth_sync ~= nil and plugin.warmth_sync.pid == 4242)
+    tick(dialog, false)
+end
+
+-- 10. A failed state read shows the error and opens no popover ---------------------------------------------
 do
     local plugin, rec = load_with(GROUPED)
     plugin:onShowHAButtonDialog()
     local grid = H.last_dialog(rec)
     rec.api_error = "connection refused"
     rec.state_value = nil
-    local dialogs_before = #rec.dialogs
+    local shown_before = #rec.shown
     H.find_button(grid, "Ceiling").callback()
     check("state error: an error message is shown", #rec.infos == 1
         and rec.infos[1].text:find("connection refused", 1, true) ~= nil)
-    check("state error: no popover opened", #rec.dialogs == dialogs_before)
+    check("state error: only the message was shown, no lamp popover",
+        #rec.shown == shown_before + 1 and H.last_shown(rec)._rows == nil)
     rec.api_error = nil
-end
-do
-    local plugin, rec = load_with(GROUPED)
-    local _, popover = open_ceiling(rec, plugin)
-    rec.api_result = nil
-    rec.api_error = "server said no"
-    popover.added_widgets[1].callback("-")   -- full brightness minus one step: a real change, so it sends
-    rec.api_error = nil
-    check("slider error: one error message", #rec.infos == 1)
-    check("slider error: text carries the error", rec.infos[1] and rec.infos[1].text:find("server said no", 1, true) ~= nil)
-    check("slider error: names the lamp", rec.infos[1] and rec.infos[1].text:find("Ceiling", 1, true) ~= nil)
 end
 
--- 8. Offline: no request; the popover opens once when Wi-Fi is back ------------------------------------
+-- 11. Offline: no request; the popover opens once when Wi-Fi is back -----------------------------------------
 do
     local plugin, rec = load_with(GROUPED)
     plugin:onShowHAButtonDialog()
@@ -210,26 +282,7 @@ do
     check("offline: queued open reads the state once", #rec.api_calls == 1 and rec.api_calls[1].kind == "getState")
 end
 
--- 9. Brightness-only lamp: one slider, no colour bar; an off lamp starts at 0 ----------------------------
-do
-    local plugin, rec = load_with(GROUPED)
-    plugin.config.entities[3].target = "light.desk"
-    plugin:onShowHAButtonDialog()
-    local grid = H.last_dialog(rec)
-    rec.state_value = BRIGHTNESS_ONLY_OFF
-    H.find_button(grid, "Desk lamp").callback()
-    local popover = H.last_dialog(rec)
-    check("brightness-only: one slider", #popover.added_widgets == 1)
-    check("brightness-only: off lamp title", popover.title == "Desk lamp\nOff", popover.title)
-    check("brightness-only: off lamp slider at 0", popover.added_widgets[1].position == 0)
-    rec.api_calls = {}
-    rec.api_result = true
-    popover.added_widgets[1].callback("+")
-    check("brightness-only: plus on an off lamp turns it on at 10 %",
-        #rec.api_calls == 1 and rec.api_calls[1].entity.data.brightness_pct == 10)
-end
-
--- 10. A stopped wait (user dismissed) shows nothing and makes no change ----------------------------------
+-- 12. A wait the user stopped: no popover, and the cancellation is said ----------------------------------------
 do
     local plugin, rec = load_with(GROUPED)
     plugin:onShowHAButtonDialog()
@@ -238,12 +291,14 @@ do
     rec.state_value = CEILING_ON
     local shown_before = #rec.shown
     H.find_button(grid, "Ceiling").callback()
-    check("dismissed: no popover", #rec.shown == shown_before)
-    check("dismissed: no messages", #rec.infos == 0)
+    check("dismissed: only the cancellation was shown, no lamp popover",
+        #rec.shown == shown_before + 1 and H.last_shown(rec)._rows == nil)
+    check("dismissed: the cancellation is said", last_info(rec) == "Request cancelled, or it could not start",
+        tostring(last_info(rec)))
     rec.dismiss = false
 end
 
--- 11. Action tile: closes the grid, runs its action in the background, as before -------------------------
+-- 13. Action tile: closes the grid, runs its action in the background, as before -------------------------
 do
     local plugin, rec = load_with(GROUPED)
     plugin:onShowHAButtonDialog()
@@ -259,7 +314,7 @@ do
         rec.trap_texts[#rec.trap_texts]:find("Contacting Home Assistant", 1, true) ~= nil)
 end
 
--- 12. Header callback is a harmless no-op -----------------------------------------------------------------
+-- 14. Header callback is a harmless no-op -----------------------------------------------------------------
 do
     local plugin, rec = load_with(GROUPED)
     plugin:onShowHAButtonDialog()
@@ -269,7 +324,7 @@ do
     check("header: tapping makes no call", #rec.api_calls == 0)
 end
 
--- 13. Lamp with a bad target is reported on tap and makes no request -------------------------------------
+-- 15. Lamp with a bad target is reported on tap and makes no request ---------------------------------------
 do
     local cfg = [[
 return {
@@ -290,17 +345,18 @@ return {
     end
 end
 
--- 14. Gesture or Tools-menu path opens the popover centred (no anchor) -------------------------------------
+-- 16. Tools-menu or gesture path opens the same popover -----------------------------------------------------
 do
     local plugin, rec = load_with(GROUPED)
     rec.state_value = CEILING_ON
     plugin:onActivateHAEvent(plugin.config.entities[1])
-    local popover = H.last_dialog(rec)
-    check("gesture: popover opened", popover ~= nil and popover.title ~= nil and popover.title:find("Ceiling", 1, true) == 1)
-    check("gesture: no anchor, so it is centred", popover.anchor == nil)
+    local dialog = H.last_shown(rec)
+    check("gesture: lamp popover opened", dialog ~= nil and dialog._rows ~= nil)
+    check("gesture: status says On", dialog ~= nil and dialog._status_text.text == "On")
+    check("gesture: the popover is centred (no anchor)", dialog ~= nil and dialog.anchor == nil)
 end
 
--- 15. Entity listed under two groups: each tile has its own id ----------------------------------------------
+-- 17. Entity listed under two groups: each tile has its own id --------------------------------------------
 do
     local cfg = [[
 return {
@@ -328,7 +384,7 @@ return {
     check("unique ids: every tile id is distinct", not dup and #ids == 3, table.concat(ids, ","))
 end
 
--- 16. Tiles are regular weight; headers are bold -----------------------------------------------------------
+-- 18. Tiles are regular weight; headers are bold ----------------------------------------------------------
 do
     local plugin, rec = load_with(GROUPED)
     plugin:onShowHAButtonDialog()
@@ -337,7 +393,7 @@ do
     check("weight: headers are bold", H.find_button(grid, "Living room").font_bold == true)
 end
 
--- 17. group = "" is ignored with a warning; with nothing else grouped the flat list is used -----------------
+-- 19. group = "" is ignored with a warning; with nothing else grouped the flat list is used ---------------
 do
     local cfg = [[
 return {
@@ -350,7 +406,7 @@ return {
     check("empty group: cleared and warned", plugin.config.entities[1].group == nil and #rec.warnings >= 1)
 end
 
--- 18. columns out of range is clamped and warned -----------------------------------------------------------
+-- 20. columns out of range is clamped and warned ----------------------------------------------------------
 do
     local cfg = [[
 return {
@@ -365,7 +421,7 @@ return {
     check("columns 9: grouped because columns is set", plugin.grouped == true)
 end
 
--- 19. Flat list dialog is unchanged when there are no groups ----------------------------------------------
+-- 21. Flat list dialog is unchanged when there are no groups ----------------------------------------------
 do
     local flat = [[
 return {

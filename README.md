@@ -261,11 +261,17 @@ return {
 
 - **Groups:** entities with the same `group` share one section, in the order the groups first appear. Entities without a `group` go in a final section without a header. Leaving `columns` out keeps the default of 2 when any entity has a `group`.
 - **Lamp popovers:** an entry with `lamp = true` opens a popover when tapped instead of running `action`. The popover reads the light's current state from Home Assistant when it opens (on/off, brightness, and colour temperature), then shows:
-  - **Off**, which sends `light.turn_off`.
-  - A **brightness** bar (10 segments, with −/+ buttons). Each segment sends `light.turn_on` with `brightness_pct`, so the value is a percentage, not 0–255.
-  - A **colour temperature** bar, shown only when the light reports a Kelvin range. It sends `light.turn_on` with `color_temp_kelvin`, spread across the light's `min_color_temp_kelvin`–`max_color_temp_kelvin`.
-  - Tapping a bar while the light is off also turns it on. `action` is ignored for lamp entries.
+  - **Off**, which sends `light.turn_off`, and **Close**.
+  - A **brightness** slider: a sun icon on the left, the value (for example `40 %`) on the right, and −/＋ buttons that move it one step. It sends `light.turn_on` with `brightness_pct` (1–100), so the value is a percentage, not 0–255.
+  - A **colour temperature** slider, shown only when the light reports a Kelvin range. It has a thermometer icon, and sends `light.turn_on` with `color_temp_kelvin` across the light's `min_color_temp_kelvin`–`max_color_temp_kelvin`.
+  - While you drag, only the number on screen moves. Home Assistant is called once, when you let go. A tap on the track or a −/＋ press sends straight away.
+  - Tapping a slider while the light is off also turns it on. `action` is ignored for lamp entries.
+  - **Sync screen warmth to this lamp** (a checkbox): shown only when the screen has natural light (warmth control) and the lamp reports a colour temperature range. Ticking it sets the screen warmth from this lamp's colour temperature, and it keeps following changes. The plugin opens a WebSocket connection to Home Assistant and subscribes to changes of that lamp's `color_temp_kelvin` (a state trigger, so other entities are not sent). The lamp's warmest value gives full warmth, its coolest gives none. Unticking stops it.
+    - Only one lamp is followed at a time. Ticking the box for another lamp moves the sync to it.
+    - The sync is not kept across a KOReader restart. A dropped connection is retried after 5, 10, 30 and then 60 seconds; after that the sync stops with a message. A rejected access token stops it at once.
+    - Home Assistant 2024.x or later is needed for the trigger subscription. Older versions still work: the plugin falls back to a subscription to all state changes and picks out the lamp itself.
   - `lamp = true` needs `target` to be a single `light.*` entity; otherwise the entry shows an error when tapped.
+  - The slider widget is ported from ZenOS (see `NOTICE`).
 - **Older `brightness_levels` lamps:** an entry with `brightness_levels` is still treated as a lamp, so existing configs keep working. The levels list is no longer used; the popover shows the sliders instead.
 - **Background requests:** Home Assistant requests run in a background process while a "Contacting Home Assistant …" message is shown, so the reader stays responsive if the server is slow. Tap the message to dismiss the wait. The HTTP timeout is 5 seconds; a slower reply shows an error.
 - **Errors:** a missing `target` on a lamp or an unreachable server shows an error when the entry is tapped. A `group` that isn't a string is ignored, with a warning in the log.

@@ -90,64 +90,52 @@ check("validateLamp: missing target", Panel.validateLamp({}) ~= nil)
 check("validateLamp: label target rejected", Panel.validateLamp({ target = { label_id = "x" } }) ~= nil)
 check("validateLamp: non-light entity rejected", Panel.validateLamp({ target = "switch.fan" }) ~= nil)
 
--- Colour temperature mapping ------------------------------------------------------------------------
-check("kelvin: position 1 is the minimum of the range", Panel.kelvinForPosition(1, 2702, 6535) == 2702)
-check("kelvin: never leaves the lamp range", Panel.kelvinForPosition(10, 2702, 6535) <= 6535)
-check("kelvin: position 10 is the maximum", Panel.kelvinForPosition(10, 2702, 6535) == 6535)
-check("kelvin: positions are whole multiples of 50 K",
-    Panel.kelvinForPosition(5, 2702, 6535) % 50 == 0)
-check("position: maximum maps to 10", Panel.positionForKelvin(6535, 2702, 6535) == 10)
-check("position: minimum maps to 1", Panel.positionForKelvin(2702, 2702, 6535) == 1)
-check("position: clamps above range", Panel.positionForKelvin(9000, 2702, 6535) == 10)
-check("position: clamps below range", Panel.positionForKelvin(1000, 2702, 6535) == 1)
-check("position: degenerate range gives 1", Panel.positionForKelvin(3000, 3000, 3000) == 1)
-
--- Tap handling ------------------------------------------------------------------------------------------
-check("tap: minus steps down", Panel.applyTap(5, "-") == 4)
-check("tap: minus stops at 1", Panel.applyTap(1, "-") == 1)
-check("tap: minus from 0 stays at 1", Panel.applyTap(0, "-") == 1)
-check("tap: plus steps up", Panel.applyTap(5, "+") == 6)
-check("tap: plus stops at 10", Panel.applyTap(10, "+") == 10)
-check("tap: a segment number is taken as is", Panel.applyTap(2, 7) == 7)
-check("tap: other input is ignored", Panel.applyTap(4, "⋮") == 4)
-
--- Lamp capabilities from Home Assistant states ----------------------------------------------------------
+-- Lamp capabilities from Home Assistant states ----------------------------------------------------
 local ceiling = Panel.lampCapabilities({ state = "on", attributes = {
     brightness = 255, color_temp_kelvin = 6535, min_color_temp_kelvin = 2702, max_color_temp_kelvin = 6535,
     supported_color_modes = { "color_temp" } } })
-check("caps: dimmable and colour-temp lamp", ceiling.on and ceiling.brightness and ceiling.color_temp)
-check("caps: full brightness is segment 10", ceiling.brightness_pos == 10)
-check("caps: warmest-to-coolest position for 6535 K", ceiling.temp_pos == 10)
+check("caps: on, dimmable, colour-temp lamp", ceiling.on and ceiling.brightness and ceiling.color_temp)
+check("caps: full brightness is 100 %", ceiling.brightness_pct == 100, tostring(ceiling.brightness_pct))
+check("caps: kelvin range and current kelvin",
+    ceiling.kelvin_min == 2702 and ceiling.kelvin_max == 6535 and ceiling.kelvin == 6535)
+check("start: brightness slider starts at 100", Panel.brightnessStart(ceiling) == 100)
+check("start: colour slider starts at 6535", Panel.kelvinStart(ceiling) == 6535)
 
 local chandelier = Panel.lampCapabilities({ state = "on", attributes = {
     brightness = 219, color_temp_kelvin = 2832, min_color_temp_kelvin = 1801, max_color_temp_kelvin = 6535,
     supported_color_modes = { "color_temp", "hs", "xy" } } })
-check("caps: 219/255 brightness rounds up to segment 9", chandelier.brightness_pos == 9)
-check("caps: 2832 K lands on segment 3", chandelier.temp_pos == 3)
+check("caps: 219/255 brightness is 86 %", chandelier.brightness_pct == 86, tostring(chandelier.brightness_pct))
+check("start: colour slider starts at 2832 K", Panel.kelvinStart(chandelier) == 2832)
 
 local industrial = Panel.lampCapabilities({ state = "on", attributes = {
     brightness = 255, supported_color_modes = { "brightness" } } })
-check("caps: brightness-only lamp has no colour bar", industrial.brightness and not industrial.color_temp)
-check("caps: brightness-only lamp has no temp position", industrial.temp_pos == nil)
+check("caps: brightness-only lamp has no colour slider", industrial.brightness and not industrial.color_temp)
 
 local off = Panel.lampCapabilities({ state = "off", attributes = {
     supported_color_modes = { "color_temp" }, min_color_temp_kelvin = 2702, max_color_temp_kelvin = 6535 } })
-check("caps: off lamp is off", off.on == false)
-check("caps: off lamp shows brightness 0 and temp 0", off.brightness_pos == 0 and off.temp_pos == 0)
+check("caps: off lamp is off, with no brightness reading", off.on == false and off.brightness_pct == nil)
+check("start: off lamp brightness slider starts at 100", Panel.brightnessStart(off) == 100)
+check("start: off lamp with no kelvin starts at the middle of the range", Panel.kelvinStart(off) == 4618)
 
 local switch_like = Panel.lampCapabilities({ state = "on", attributes = { supported_color_modes = { "onoff" } } })
-check("caps: on/off-only light has no brightness bar", switch_like.brightness == false)
+check("caps: on/off-only light has no brightness slider", switch_like.brightness == false)
 
 local no_modes = Panel.lampCapabilities({ state = "on", attributes = {} })
 check("caps: no reported modes means no sliders", no_modes.brightness == false and no_modes.color_temp == false)
-
 check("caps: nil state is treated as off", Panel.lampCapabilities(nil).on == false)
 
--- Status text ------------------------------------------------------------------------------------------
+local dim = Panel.lampCapabilities({ state = "on", attributes = { brightness = 1, supported_color_modes = { "brightness" } } })
+check("caps: a very dim lamp reads 1 %, never 0", dim.brightness_pct == 1, tostring(dim.brightness_pct))
+local half = Panel.lampCapabilities({ state = "on", attributes = { brightness = 128, supported_color_modes = { "brightness" } } })
+check("caps: 128/255 is 50 %", half.brightness_pct == 50, tostring(half.brightness_pct))
+
+local hot = Panel.lampCapabilities({ state = "on", attributes = { color_temp_kelvin = 9000,
+    min_color_temp_kelvin = 2702, max_color_temp_kelvin = 6535, supported_color_modes = { "color_temp" } } })
+check("start: kelvin above the range is clamped", Panel.kelvinStart(hot) == 6535)
+
+-- Status text ------------------------------------------------------------------------------------
 check("status: off", Panel.statusText(off) == "Off")
-check("status: brightness and kelvin", Panel.statusText(ceiling) == "On · 100 % · 6535 K",
-    Panel.statusText(ceiling))
-check("status: brightness only", Panel.statusText(industrial) == "On · 100 %", Panel.statusText(industrial))
+check("status: on", Panel.statusText(ceiling) == "On")
 check("status: on with nothing to show", Panel.statusText(switch_like) == "On")
 
 print(string.format("panel_test: %d passed, %d failed", passed, failed))

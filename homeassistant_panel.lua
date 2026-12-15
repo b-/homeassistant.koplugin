@@ -8,9 +8,6 @@ Panel.FILLER = {}
 
 local MIN_COLUMNS, MAX_COLUMNS, DEFAULT_COLUMNS = 1, 4, 2
 
---- Number of segments on each lamp slider. Segment n means n * 10 % brightness.
-Panel.SEGMENTS = 10
-
 --- Grouped mode is on when the config sets `columns` or any entity has a non-empty `group`.
 function Panel.isGrouped(config)
     if config.columns ~= nil then
@@ -105,33 +102,14 @@ function Panel.validateLamp(entity)
     return nil
 end
 
---- Maps a 1..SEGMENTS position to a colour temperature in Kelvin, rounded to 50 K.
-function Panel.kelvinForPosition(position, kelvin_min, kelvin_max)
-    local fraction = (position - 1) / (Panel.SEGMENTS - 1)
-    local kelvin = kelvin_min + (kelvin_max - kelvin_min) * fraction
-    local rounded = math.floor(kelvin / 50 + 0.5) * 50
-    -- Rounding can overshoot the lamp's range, so keep the result inside it
-    return math.max(kelvin_min, math.min(kelvin_max, rounded))
-end
-
---- Maps a Kelvin value to the nearest 1..SEGMENTS position.
-function Panel.positionForKelvin(kelvin, kelvin_min, kelvin_max)
-    if kelvin_max <= kelvin_min then
-        return 1
-    end
-    local fraction = (kelvin - kelvin_min) / (kelvin_max - kelvin_min)
-    local position = math.floor(1 + fraction * (Panel.SEGMENTS - 1) + 0.5)
-    return math.max(1, math.min(Panel.SEGMENTS, position))
-end
-
---- Reads what a lamp can do and where its sliders should sit, from a Home Assistant state object.
+--- Reads what a lamp can do, from a Home Assistant state object.
 -- Returns a table:
---   on            boolean
---   brightness    boolean  (the lamp can dim)
---   brightness_pos 0..SEGMENTS (0 when the lamp is off)
---   color_temp    boolean  (the lamp reports a Kelvin range)
---   temp_pos      1..SEGMENTS or nil
---   kelvin_min, kelvin_max, kelvin  numbers or nil
+--   on              boolean
+--   brightness      boolean  (the lamp can dim)
+--   brightness_pct  1..100 or nil (nil when the lamp is off or reports no brightness)
+--   color_temp      boolean  (the lamp reports a Kelvin range)
+--   kelvin_min, kelvin_max  numbers or nil
+--   kelvin          number or nil (the current colour temperature)
 function Panel.lampCapabilities(state)
     local attrs = (state and state.attributes) or {}
     local modes = {}
@@ -150,11 +128,8 @@ function Panel.lampCapabilities(state)
     end
     caps.brightness = attrs.brightness ~= nil or can_dim
 
-    local percent_of_255 = type(attrs.brightness) == "number" and attrs.brightness / 255 or nil
-    if caps.on and percent_of_255 then
-        caps.brightness_pos = math.max(1, math.min(Panel.SEGMENTS, math.ceil(percent_of_255 * Panel.SEGMENTS - 0.0001)))
-    else
-        caps.brightness_pos = 0
+    if caps.on and type(attrs.brightness) == "number" then
+        caps.brightness_pct = math.max(1, math.min(100, math.floor(attrs.brightness / 255 * 100 + 0.5)))
     end
 
     caps.kelvin_min = attrs.min_color_temp_kelvin
@@ -162,45 +137,25 @@ function Panel.lampCapabilities(state)
     caps.kelvin = attrs.color_temp_kelvin
     caps.color_temp = modes.color_temp == true and type(caps.kelvin_min) == "number"
         and type(caps.kelvin_max) == "number" and caps.kelvin_max > caps.kelvin_min
-    if caps.color_temp then
-        if caps.on and type(caps.kelvin) == "number" then
-            caps.temp_pos = Panel.positionForKelvin(caps.kelvin, caps.kelvin_min, caps.kelvin_max)
-        else
-            caps.temp_pos = 0
-        end
-    end
     return caps
 end
 
---- Applies a ButtonProgressWidget callback value to a position.
--- `tap` is "-", "+", a segment number, or anything else (ignored, e.g. the "more" button).
-function Panel.applyTap(current, tap)
-    if tap == "-" then
-        return math.max(1, current - 1)
-    elseif tap == "+" then
-        return math.min(Panel.SEGMENTS, current + 1)
-    elseif type(tap) == "number" and tap >= 1 and tap <= Panel.SEGMENTS then
-        return tap
-    end
-    return current
+--- Starting value of the brightness slider: the lamp's brightness, or 100 when it is off.
+function Panel.brightnessStart(caps)
+    return caps.brightness_pct or 100
 end
 
---- Status line for the popover title, e.g. "On · 80 % · 3000 K" or "Off".
+--- Starting value of the colour slider: the lamp's Kelvin, or the middle of its range when unknown.
+function Panel.kelvinStart(caps)
+    if type(caps.kelvin) == "number" then
+        return math.max(caps.kelvin_min, math.min(caps.kelvin_max, caps.kelvin))
+    end
+    return math.floor((caps.kelvin_min + caps.kelvin_max) / 2)
+end
+
+--- Status line for the popover, "On" or "Off".
 function Panel.statusText(caps)
-    if not caps.on then
-        return "Off"
-    end
-    local parts = {}
-    if caps.brightness then
-        table.insert(parts, string.format("%d %%", caps.brightness_pos * 10))
-    end
-    if caps.color_temp and caps.temp_pos and caps.temp_pos > 0 then
-        table.insert(parts, string.format("%d K", Panel.kelvinForPosition(caps.temp_pos, caps.kelvin_min, caps.kelvin_max)))
-    end
-    if #parts == 0 then
-        return "On"
-    end
-    return "On · " .. table.concat(parts, " · ")
+    return caps.on and "On" or "Off"
 end
 
 return Panel

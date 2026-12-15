@@ -1,0 +1,21 @@
+homeassistant.koplugin
+=======================
+
+The plugin's own code is MIT licensed (see LICENSE).
+
+Third-party code and assets
+---------------------------
+
+homeassistant_zen_slider.lua
+    Ported from ZenOS (https://github.com/xzenlabs/zenos), file common/ui/zen_slider.lua.
+    ZenOS is licensed under GPL-3.0. The ZenOS author gave explicit permission to use this
+    code in this MIT-licensed project. Changes from the original: the accent colours are
+    replaced by black, and the ZenOS touch-menu hooks are removed. The drawing and gesture
+    code are otherwise as in ZenOS.
+
+    If any other ZenOS contributor wrote parts of this file, that permission does not
+    cover their code. Check the ZenOS history before relicensing or redistributing.
+
+icons/brightness.svg, icons/warmth.svg
+    Copied from the ZenOS icons folder. The warmth icon's file header credits SVG Repo
+    (svgrepo.com). Check the icons' licences before redistributing them outside this project.

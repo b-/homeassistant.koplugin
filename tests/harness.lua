@@ -22,6 +22,48 @@ local function newclass(parent)
     return cls
 end
 
+-- Geometry rectangles with the two hit-test methods the widgets use
+local GeomMT = {}
+GeomMT.__index = GeomMT
+function GeomMT:notIntersectWith(r)
+    return self.x + self.w <= r.x or r.x + r.w <= self.x
+        or self.y + self.h <= r.y or r.y + r.h <= self.y
+end
+function GeomMT:intersectWith(r) return not self:notIntersectWith(r) end
+function GeomMT:copy() return H.geom(self.x, self.y, self.w, self.h) end
+function GeomMT:combine(o) return self end
+
+--- A Geom-like rectangle; used for gesture positions (w = h = 1) and widget dimen values.
+function H.geom(x, y, w, h)
+    return setmetatable({ x = x or 0, y = y or 0, w = w or 0, h = h or 0 }, GeomMT)
+end
+
+--- A gesture position (1-pixel rectangle) at x, y
+function H.point(x, y)
+    return H.geom(x, y, 1, 1)
+end
+
+-- Shared methods for every stubbed widget (text, icons, containers, buttons)
+local WidgetMethods = {}
+WidgetMethods.__index = WidgetMethods
+function WidgetMethods:getSize()
+    return { w = self.width or self.w or 40, h = self.height or self.h or 20 }
+end
+function WidgetMethods:free() end
+function WidgetMethods:setText(text) self.text = text end
+function WidgetMethods:paintTo() end
+function WidgetMethods:getButtonById() return nil end
+
+local function widget_class(name)
+    return {
+        new = function(_, o)
+            o = o or {}
+            o.widget_name = name
+            return setmetatable(o, WidgetMethods)
+        end,
+    }
+end
+
 --- Writes config_text as the plugin's config file.
 function H.write_config(config_text)
     os.execute("mkdir -p " .. SETTINGS_DIR)
@@ -35,8 +77,16 @@ function H.load(dir)
     local rec = {
         shown = {}, closed = {}, dialogs = {}, infos = {}, warnings = {},
         dispatch = {}, api_calls = {}, api_result = nil, offline = false, rerun = nil,
-        bars = {}, trap_texts = {}, dismiss = false, state_value = nil,
+        trap_texts = {}, dismiss = false, state_value = nil,
+        natural_light = false, warmth = {}, scheduled = {}, dirty = 0,
+        forks = {}, terminated = {}, child_done = false, fork_pid = 4242,
     }
+
+    -- Drop cached plugin modules so every load binds to this load's stubs
+    for _, name in ipairs({ "homeassistant_lamp_dialog", "homeassistant_zen_slider",
+        "homeassistant_warmth_sync", "homeassistant_ws", "homeassistant_panel" }) do
+        package.loaded[name] = nil
+    end
 
     package.path = dir .. "/?.lua;" .. package.path
 
@@ -50,7 +100,16 @@ function H.load(dir)
         registerAction = function(_, id, t) rec.dispatch[id] = t end,
     }
     package.loaded["datastorage"] = { getSettingsDir = function() return SETTINGS_DIR end }
-    package.loaded["ffi/util"] = { copyFile = function() return nil end }
+    package.loaded["ffi/util"] = {
+        copyFile = function() return nil end,
+        -- Subprocesses: the fork returns a fake pid and records the task; tests run the child by hand
+        runInSubProcess = function(task)
+            table.insert(rec.forks, task)
+            return rec.fork_pid
+        end,
+        isSubProcessDone = function() return rec.child_done end,
+        terminateSubProcess = function(pid) table.insert(rec.terminated, pid) end,
+    }
     package.loaded["libs/libkoreader-lfs"] = {
         attributes = function(path)
             local f = io.open(path, "r")
@@ -61,6 +120,8 @@ function H.load(dir)
     package.loaded["ui/uimanager"] = {
         show = function(_, w) table.insert(rec.shown, w) end,
         close = function(_, w) table.insert(rec.closed, w) end,
+        setDirty = function() rec.dirty = rec.dirty + 1 end,
+        scheduleIn = function(_, delay, fn) table.insert(rec.scheduled, { delay = delay, fn = fn }) end,
     }
     package.loaded["ui/network/manager"] = {
         willRerunWhenOnline = function(_, fn)
@@ -75,10 +136,35 @@ function H.load(dir)
     package.loaded["ui/widget/infomessage"] = {
         new = function(_, o) table.insert(rec.infos, o) return o end,
     }
-    package.loaded["ui/geometry"] = { new = function(_, t) return t end }
-    package.loaded["ui/size"] = { border = { window = 2 }, padding = { button = 2, large = 10 } }
+    package.loaded["ui/geometry"] = {
+        new = function(_, t) return H.geom(t.x, t.y, t.w, t.h) end,
+    }
+    package.loaded["ui/size"] = {
+        border = { window = 2 },
+        padding = { button = 2, large = 10 },
+        radius = { window = 8 },
+    }
+    package.loaded["optmath"] = {
+        round = function(x) return math.floor(x + 0.5) end,
+    }
+    package.loaded["ffi/blitbuffer"] = {
+        COLOR_WHITE = 0xFF, COLOR_BLACK = 0x00, COLOR_DARK_GRAY = 0x55,
+        isColor8 = function() return true end,
+    }
+
+    local screen = {
+        getWidth = function() return 600 end,
+        getHeight = function() return 800 end,
+        scaleBySize = function(_, n) return n end,
+        night_mode = false,
+        bb = {},
+    }
     package.loaded["device"] = {
-        screen = { getWidth = function() return 600 end, getHeight = function() return 800 end },
+        screen = screen,
+        powerd = {
+            setWarmth = function(_, warmth) table.insert(rec.warmth, warmth) end,
+        },
+        hasNaturalLight = function() return rec.natural_light end,
     }
 
     -- Trapper: runs the wrapped function directly, and the "subprocess" as a direct call.
@@ -89,14 +175,6 @@ function H.load(dir)
             table.insert(rec.trap_texts, text)
             if rec.dismiss then return false end
             return true, task()
-        end,
-    }
-
-    -- ButtonProgressWidget: records each bar; tests call bar.callback(tap) like a tap would
-    package.loaded["ui/widget/buttonprogresswidget"] = {
-        new = function(_, o)
-            table.insert(rec.bars, o)
-            return o
         end,
     }
 
@@ -123,6 +201,42 @@ function H.load(dir)
         return nil
     end
     package.loaded["ui/widget/buttondialog"] = ButtonDialog
+
+    -- Widgets used by the lamp popover: plain recording tables
+    package.loaded["ui/font"] = { getFace = function(_, name, size) return { name = name, size = size } end }
+    package.loaded["ui/gesturerange"] = { new = function(_, o) return o end }
+    package.loaded["ui/widget/button"] = widget_class("Button")
+    package.loaded["ui/widget/buttontable"] = widget_class("ButtonTable")
+    package.loaded["ui/widget/checkbutton"] = widget_class("CheckButton")
+    package.loaded["ui/widget/container/centercontainer"] = widget_class("CenterContainer")
+    package.loaded["ui/widget/container/framecontainer"] = widget_class("FrameContainer")
+    package.loaded["ui/widget/container/rightcontainer"] = widget_class("RightContainer")
+    package.loaded["ui/widget/horizontalgroup"] = widget_class("HorizontalGroup")
+    package.loaded["ui/widget/horizontalspan"] = widget_class("HorizontalSpan")
+    package.loaded["ui/widget/iconwidget"] = widget_class("IconWidget")
+    package.loaded["ui/widget/textwidget"] = widget_class("TextWidget")
+    package.loaded["ui/widget/verticalgroup"] = widget_class("VerticalGroup")
+    package.loaded["ui/widget/verticalspan"] = widget_class("VerticalSpan")
+
+    -- InputContainer: as in KOReader, new() runs init() and gives each widget its own ges_events
+    local InputContainer = {}
+    InputContainer.__index = InputContainer
+    InputContainer.extend = function(self, fields)
+        local sub = setmetatable({}, { __index = self })
+        sub.__index = sub
+        for k, v in pairs(fields or {}) do sub[k] = v end
+        sub.extend = InputContainer.extend
+        sub.new = InputContainer.new
+        return sub
+    end
+    InputContainer.new = function(self, o)
+        o = o or {}
+        o.ges_events = o.ges_events or {}
+        setmetatable(o, { __index = self })
+        if self.init then o:init() end
+        return o
+    end
+    package.loaded["ui/widget/container/inputcontainer"] = InputContainer
 
     -- Recording Home Assistant API
     local API = {}
@@ -160,6 +274,11 @@ function H.last_dialog(rec)
     return rec.dialogs[#rec.dialogs]
 end
 
+--- Returns the last widget passed to UIManager:show (for the lamp popover, the LampDialog)
+function H.last_shown(rec)
+    return rec.shown[#rec.shown]
+end
+
 --- Finds the first button in a dialog whose text matches exactly
 function H.find_button(dialog, text)
     for _, row in ipairs(dialog.buttons or {}) do
@@ -168,6 +287,26 @@ function H.find_button(dialog, text)
         end
     end
     return nil
+end
+
+--- Depth-first search of a widget tree (array parts only) for the first widget with this widget_name
+function H.find_widget(root, name)
+    if type(root) ~= "table" then return nil end
+    if root.widget_name == name then return root end
+    for _, child in ipairs(root) do
+        local found = H.find_widget(child, name)
+        if found then return found end
+    end
+    return nil
+end
+
+--- Every widget with this widget_name in the tree, in order
+function H.find_widgets(root, name, out)
+    out = out or {}
+    if type(root) ~= "table" then return out end
+    if root.widget_name == name then table.insert(out, root) end
+    for _, child in ipairs(root) do H.find_widgets(child, name, out) end
+    return out
 end
 
 --- Serializes a value deterministically; functions become "<fn>" and internal keys are skipped

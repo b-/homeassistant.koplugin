@@ -8,7 +8,6 @@ local DataStorage = require("datastorage")
 local ffiutil = require("ffi/util")
 local lfs = require("libs/libkoreader-lfs")
 local Device = require("device")
-local Geom = require("ui/geometry")
 local Size = require("ui/size")
 local Trapper = require("ui/trapper")
 local UIManager = require("ui/uimanager")
@@ -16,7 +15,8 @@ local NetworkMgr = require("ui/network/manager")
 local WidgetContainer = require("ui/widget/container/widgetcontainer")
 local InfoMessage = require("ui/widget/infomessage")
 local ButtonDialog = require("ui/widget/buttondialog")
-local ButtonProgressWidget = require("ui/widget/buttonprogresswidget")
+local LampDialog = require("homeassistant_lamp_dialog")
+local Sync = require("homeassistant_warmth_sync")
 local API = require("homeassistant_api")
 local Panel = require("homeassistant_panel")
 
@@ -256,7 +256,7 @@ function HomeAssistant:showGroupedGrid()
                         font_bold = false, -- tiles are regular weight; headers use font_bold = true
                         callback = function()
                             if Panel.isLamp(entity) then
-                                self:onShowLampPopover(entity, grid, id)
+                                self:onShowLampPopover(entity)
                             else
                                 UIManager:close(grid) -- close the grid first, as the flat list does
                                 self:onActivateHAEvent(entity)
@@ -278,31 +278,19 @@ function HomeAssistant:showGroupedGrid()
     UIManager:show(grid)
 end
 
---- Anchor for a popover opened from a grid tile: above or below the tile, or nil to centre it
-function HomeAssistant:gridAnchor(grid, cell_id)
-    if not (grid and cell_id) then
-        return nil
-    end
-    return function()
-        local button = grid:getButtonById(cell_id)
-        if button and button.dimen then
-            local d = button.dimen
-            -- A fresh Geom each time: MovableContainer writes into the table it gets back
-            return Geom:new { x = d.x, y = d.y, w = d.w, h = d.h }
-        end
-    end
-end
-
 --- Runs a Home Assistant request in a subprocess, so the reader keeps responding while it waits.
 -- Must be called inside Trapper:wrap. The user can tap to stop waiting.
--- Returns result, err on completion; nil, nil, true if the user stopped waiting; nil, err if the subprocess failed.
+-- Returns result, err on completion; nil, nil, true if the wait was stopped; nil, err if no result came back.
 function HomeAssistant:requestInBackground(text, request)
     local completed, outcome = Trapper:dismissableRunInSubprocess(function()
         local result, err = request()
         return { result = result, err = err }
     end, text)
 
+    -- On this KOReader build, false means either the user dismissed the wait or the fork failed.
+    -- Both end the request, so say so rather than failing silently.
     if completed == false then
+        UIManager:show(InfoMessage:new { text = _("Request cancelled, or it could not start"), timeout = 2 })
         return nil, nil, true
     end
     if type(outcome) ~= "table" then
@@ -311,17 +299,16 @@ function HomeAssistant:requestInBackground(text, request)
     return outcome.result, outcome.err
 end
 
---- Opens the lamp control popover: brightness and colour temperature sliders, plus Off.
--- The lamp's current state is read when the popover opens. Anchored to the tapped grid tile when opened from
--- the grid; centred otherwise. The grid stays open underneath.
-function HomeAssistant:onShowLampPopover(entity, grid, cell_id)
+--- Opens the lamp popover: brightness and colour temperature sliders, the optional screen warmth checkbox, and Off.
+-- The lamp's current state is read when the popover opens. The popover is centred on screen.
+function HomeAssistant:onShowLampPopover(entity)
     if entity.config_error then
         self:buildMessage(entity, nil, entity.config_error)
         return
     end
 
     -- Offline: open the popover once Wi-Fi is back
-    if NetworkMgr:willRerunWhenOnline(function() self:onShowLampPopover(entity, grid, cell_id) end) then
+    if NetworkMgr:willRerunWhenOnline(function() self:onShowLampPopover(entity) end) then
         return
     end
 
@@ -340,89 +327,93 @@ function HomeAssistant:onShowLampPopover(entity, grid, cell_id)
             self:buildMessage(entity, nil, "Home Assistant returned no state for " .. entity.target)
             return
         end
-        self:showLampDialog(entity, Panel.lampCapabilities(state), self:gridAnchor(grid, cell_id))
+        self:showLampDialog(entity, Panel.lampCapabilities(state))
     end)
 end
 
---- Shows the lamp popover for the given capabilities; a slider tap sends one light.turn_on and redraws
-function HomeAssistant:showLampDialog(entity, caps, anchor)
-    local dialog
-    local screen = Device.screen
-    local bar_width = math.floor(math.min(screen:getWidth(), screen:getHeight()) * 0.6)
-        - 2 * Size.border.window - 2 * Size.padding.button - 2 * Size.padding.large
-
-    -- Redraws the popover with new slider positions (the change itself is sent by the slider callback)
-    local function redraw(new_caps)
-        UIManager:close(dialog)
-        self:showLampDialog(entity, new_caps, anchor)
+--- Shows the lamp popover for the given capabilities. Slider changes send light calls; the dialog stays open.
+function HomeAssistant:showLampDialog(entity, caps)
+    -- The sync checkbox needs a screen with natural light (warmth) and a lamp with a Kelvin range
+    local sync
+    if caps.color_temp and Device:hasNaturalLight() then
+        sync = {
+            checked = self:isWarmthSyncFor(entity),
+            on_toggle = function(checked) self:setWarmthSync(entity, caps, checked) end,
+        }
     end
 
-    local function copy_caps()
-        local c = {}
-        for k, v in pairs(caps) do c[k] = v end
-        return c
-    end
-
-    dialog = ButtonDialog:new {
-        title = entity.label .. "\n" .. Panel.statusText(caps),
-        title_align = "center",
-        width_factor = 0.6,
-        buttons = {
-            {
-                {
-                    text = "Off",
-                    align = "center",
-                    callback = function()
-                        UIManager:close(dialog)
-                        self:onActivateHAEvent({ label = entity.label, action = "light.turn_off",
-                            target = entity.target, quiet = true })
-                    end,
-                },
-            },
-        },
-        anchor = anchor,
+    local dialog = LampDialog:new {
+        title = entity.label,
+        is_on = caps.on,
+        icons_dir = self.path .. "/icons/",
+        brightness = caps.brightness and { value = Panel.brightnessStart(caps), min = 1, max = 100 } or nil,
+        colour = caps.color_temp and {
+            value = Panel.kelvinStart(caps), min = caps.kelvin_min, max = caps.kelvin_max,
+        } or nil,
+        sync = sync,
+        on_brightness = function(pct)
+            self:sendLightData(entity, { brightness_pct = pct })
+        end,
+        on_colour = function(kelvin)
+            self:sendLightData(entity, { color_temp_kelvin = kelvin })
+        end,
+        on_off = function()
+            self:onActivateHAEvent({ label = entity.label, action = "light.turn_off",
+                target = entity.target, quiet = true })
+        end,
     }
-
-    if caps.brightness then
-        dialog:addWidget(ButtonProgressWidget:new {
-            width = bar_width,
-            num_buttons = Panel.SEGMENTS,
-            position = caps.brightness_pos,
-            fine_tune = true, -- -/+ buttons at the ends
-            callback = function(tap)
-                local pos = Panel.applyTap(caps.brightness_pos, tap)
-                if pos == caps.brightness_pos and caps.on then
-                    return
-                end
-                local new_caps = copy_caps()
-                new_caps.brightness_pos, new_caps.on = pos, true
-                self:sendLightData(entity, { brightness_pct = pos * 10 })
-                redraw(new_caps)
-            end,
-        })
-    end
-
-    if caps.color_temp then
-        dialog:addWidget(ButtonProgressWidget:new {
-            width = bar_width,
-            num_buttons = Panel.SEGMENTS,
-            position = caps.temp_pos,
-            fine_tune = true,
-            callback = function(tap)
-                local pos = Panel.applyTap(caps.temp_pos, tap)
-                if pos == caps.temp_pos and caps.on then
-                    return
-                end
-                local kelvin = Panel.kelvinForPosition(pos, caps.kelvin_min, caps.kelvin_max)
-                local new_caps = copy_caps()
-                new_caps.temp_pos, new_caps.on = pos, true
-                self:sendLightData(entity, { color_temp_kelvin = kelvin })
-                redraw(new_caps)
-            end,
-        })
-    end
-
     UIManager:show(dialog)
+end
+
+--- True while the screen warmth sync is following this lamp.
+function HomeAssistant:isWarmthSyncFor(entity)
+    return self.warmth_sync ~= nil and self.warmth_sync.deps.entity_id == entity.target
+end
+
+--- The "Sync screen warmth" checkbox. Ticking it follows the lamp's colour temperature (a Home Assistant
+-- WebSocket subscription to state_changed); unticking stops it. Only one lamp is followed at a time.
+function HomeAssistant:setWarmthSync(entity, caps, on)
+    if self.warmth_sync then
+        local previous = self.warmth_sync
+        self.warmth_sync = nil
+        previous:stop()
+    end
+    if not on then
+        UIManager:show(InfoMessage:new { text = _("Screen warmth no longer follows the lamp"), timeout = 2 })
+        return
+    end
+
+    local sync
+    sync = Sync.new {
+        config = self.config,
+        entity_id = entity.target,
+        range = { min = caps.kelvin_min, max = caps.kelvin_max },
+        apply = function(warmth)
+            if Device:hasNaturalLight() then
+                Device.powerd:setWarmth(warmth)
+            end
+        end,
+        fork = function(task) return ffiutil.runInSubProcess(task, false, false) end,
+        is_done = function(pid) return ffiutil.isSubProcessDone(pid) end,
+        terminate = function(pid)
+            ffiutil.terminateSubProcess(pid)
+            -- Reap the killed child later so it does not stay a zombie
+            UIManager:scheduleIn(2, function() ffiutil.isSubProcessDone(pid) end)
+        end,
+        UIManager = UIManager,
+        on_stop = function(reason)
+            if self.warmth_sync == sync then
+                self.warmth_sync = nil
+            end
+            UIManager:show(InfoMessage:new { text = reason, timeout = 4 })
+        end,
+    }
+    self.warmth_sync = sync
+    if caps.on and type(caps.kelvin) == "number" then
+        sync:applyKelvin(caps.kelvin)
+    end
+    sync:start()
+    UIManager:show(InfoMessage:new { text = _("Screen warmth follows ") .. entity.label, timeout = 2 })
 end
 
 --- Sends a light.turn_on with the given data, silently on success
